@@ -168,7 +168,7 @@ SUPABASE_KEY=your_supabase_key
 
 ```sql
 -- system_guard 거래 활성화
-UPDATE system_guard SET trading_enabled = true WHERE id = 'default';
+UPDATE system_guard SET trading_enabled = true WHERE id = 1;
 ```
 
 ### 2-5. PM2 실행
@@ -268,7 +268,7 @@ node dist/cli.js portfolio-signal \
 pm2 stop trade-executor
 
 # 또는 Supabase에서 전역 차단
-# SQL: UPDATE system_guard SET trading_enabled = false WHERE id = 'default';
+# SQL: UPDATE system_guard SET trading_enabled = false WHERE id = 1;
 
 # 진행 중 포지션 확인 (필요시 앱/거래소에서 수동 청산)
 ```
