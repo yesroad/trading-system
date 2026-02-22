@@ -94,6 +94,8 @@ export interface ExposureValidationResult {
 export interface RiskValidationParams {
   /** 심볼 */
   symbol: string;
+  /** 신호 타입 */
+  signalType: 'BUY' | 'SELL';
   /** 시장 */
   market: Market;
   /** 브로커 */

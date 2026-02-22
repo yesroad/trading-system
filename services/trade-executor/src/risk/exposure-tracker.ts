@@ -1,7 +1,7 @@
 import Big from 'big.js';
 import { createLogger } from '@workspace/shared-utils';
 import { checkTotalExposure as checkTotalExposureUtil } from '@workspace/trading-utils';
-import { getSupabase } from '@workspace/db-client';
+import { getSupabase, getLatestStoredPrice } from '@workspace/db-client';
 import { getAccountSize } from './position-sizer.js';
 import type { ExposureValidationResult, Broker, Market } from './types.js';
 
@@ -16,6 +16,16 @@ const EXPOSURE_CONFIG = {
   /** 심볼당 최대 노출도 (25% = 0.25) */
   MAX_SYMBOL_EXPOSURE: 0.25,
 };
+
+function normalizePositionMarket(market: string): Market | null {
+  if (market === 'CRYPTO' || market === 'KRX' || market === 'US') {
+    return market;
+  }
+  if (market === 'KR') {
+    return 'KRX';
+  }
+  return null;
+}
 
 /**
  * 현재 포지션 가치 계산
@@ -68,29 +78,28 @@ export async function getCurrentPositionValue(params?: {
   let totalValue = new Big(0);
 
   for (const position of positions) {
-    // 현재가 조회 (최신 캔들)
-    const tableName = getTableName(position.market);
-    const { data: candles } = await supabase
-      .from(tableName)
-      .select('close')
-      .eq('symbol', position.symbol)
-      .order('candle_time', { ascending: false })
-      .limit(1)
-      .maybeSingle();
+    const market = normalizePositionMarket(String(position.market));
+    const latestPrice = market
+      ? await getLatestStoredPrice({
+          market,
+          symbol: String(position.symbol),
+        })
+      : null;
 
-    if (!candles) {
+    if (!latestPrice) {
       logger.warn('현재가 조회 실패, 평균 단가 사용', {
         symbol: position.symbol,
         market: position.market,
       });
       // 현재가를 못 찾으면 평균 단가 사용
-      const positionValue = new Big(position.qty).times(new Big(position.avg_price));
+      const fallbackAvgPrice = position.avg_price ?? 0;
+      const positionValue = new Big(position.qty).times(new Big(fallbackAvgPrice));
       totalValue = totalValue.plus(positionValue);
       continue;
     }
 
     // 3. 현재가 × 수량
-    const currentPrice = new Big(candles.close);
+    const currentPrice = new Big(latestPrice.price);
     const positionValue = new Big(position.qty).times(currentPrice);
     totalValue = totalValue.plus(positionValue);
 
@@ -98,6 +107,8 @@ export async function getCurrentPositionValue(params?: {
       symbol: position.symbol,
       qty: position.qty,
       currentPrice: currentPrice.toString(),
+      asOf: latestPrice.asOf,
+      sourceTable: latestPrice.table,
       positionValue: positionValue.toString(),
     });
   }
@@ -111,20 +122,19 @@ export async function getCurrentPositionValue(params?: {
   return totalValue;
 }
 
-/**
- * 마켓에 따른 캔들 테이블 이름 반환
- */
-function getTableName(market: Market): string {
-  switch (market) {
-    case 'CRYPTO':
-      return 'upbit_candles';
-    case 'KRX':
-      return 'kis_candles';
-    case 'US':
-      return 'yf_candles';
-    default:
-      throw new Error(`알 수 없는 마켓: ${market}`);
+async function getPortfolioEquity(params: { broker: Broker; market?: Market }): Promise<Big> {
+  const cash = await getAccountSize(params.broker, params.market);
+  const currentPositionValue = await getCurrentPositionValue({
+    broker: params.broker,
+    market: params.market,
+  });
+
+  const equity = cash.plus(currentPositionValue);
+  if (equity.gt(0)) {
+    return equity;
   }
+
+  return new Big(1);
 }
 
 /**
@@ -137,9 +147,10 @@ function getTableName(market: Market): string {
  */
 export async function checkTotalExposure(params: {
   broker: Broker;
+  market?: Market;
   newPositionValue: Big;
 }): Promise<ExposureValidationResult> {
-  const { broker, newPositionValue } = params;
+  const { broker, market, newPositionValue } = params;
 
   logger.debug('총 노출도 체크 시작', {
     broker,
@@ -147,10 +158,10 @@ export async function checkTotalExposure(params: {
   });
 
   // 계좌 크기 조회
-  const accountSize = await getAccountSize(broker);
+  const accountSize = await getPortfolioEquity({ broker, market });
 
   // 현재 보유 포지션 가치 조회
-  const currentTotalValue = await getCurrentPositionValue({ broker });
+  const currentTotalValue = await getCurrentPositionValue({ broker, market });
   const currentPositions = currentTotalValue.gt(0) ? [currentTotalValue] : [];
   const maxExposure = new Big(EXPOSURE_CONFIG.MAX_TOTAL_EXPOSURE);
 
@@ -177,6 +188,7 @@ export async function checkTotalExposure(params: {
   if (!exposureResult.valid) {
     logger.warn('총 노출도 제한 위반', {
       broker,
+      market,
       currentExposure: currentExposure.times(100).toFixed(2) + '%',
       newExposure: newExposure.times(100).toFixed(2) + '%',
       maxExposure: maxExposure.times(100).toFixed(2) + '%',
@@ -185,6 +197,7 @@ export async function checkTotalExposure(params: {
   } else {
     logger.debug('총 노출도 체크 통과', {
       broker,
+      market,
       newExposure: newExposure.times(100).toFixed(2) + '%',
     });
   }
@@ -203,9 +216,10 @@ export async function checkTotalExposure(params: {
 export async function checkSymbolExposure(params: {
   symbol: string;
   broker: Broker;
+  market?: Market;
   positionValue: Big;
 }): Promise<ExposureValidationResult> {
-  const { symbol, broker, positionValue } = params;
+  const { symbol, broker, market, positionValue } = params;
 
   logger.debug('심볼 노출도 체크 시작', {
     symbol,
@@ -214,7 +228,7 @@ export async function checkSymbolExposure(params: {
   });
 
   // 계좌 크기 조회
-  const accountSize = await getAccountSize(broker);
+  const accountSize = await getPortfolioEquity({ broker, market });
 
   // 노출도 계산
   const exposure = positionValue.div(accountSize);
@@ -240,6 +254,7 @@ export async function checkSymbolExposure(params: {
     logger.warn('심볼 노출도 제한 위반', {
       symbol,
       broker,
+      market,
       exposure: exposure.times(100).toFixed(2) + '%',
       maxExposure: maxExposure.times(100).toFixed(2) + '%',
       violations,
@@ -248,6 +263,7 @@ export async function checkSymbolExposure(params: {
     logger.debug('심볼 노출도 체크 통과', {
       symbol,
       broker,
+      market,
       exposure: exposure.times(100).toFixed(2) + '%',
     });
   }

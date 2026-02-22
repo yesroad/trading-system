@@ -274,6 +274,7 @@ async function runMarketLoop(market: Market): Promise<void> {
         // 4-1. ✨ 리스크 검증 (Phase 4)
         const riskValidation = await validateTradeRisk({
           symbol: signal.symbol,
+          signalType: signal.signal_type as 'BUY' | 'SELL',
           market: signal.market,
           broker: signal.broker,
           entry: new Big(signal.entry_price),

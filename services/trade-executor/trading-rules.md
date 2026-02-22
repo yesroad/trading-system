@@ -57,6 +57,10 @@
   4. 주문 실행 (`executeOrder`)
   5. 신호 소비 처리 (`markSignalConsumed`)
 - 리스크 검증 실패/주문 실패/예외 발생 시에도 신호는 소비 처리하여 무한 재시도를 방지한다.
+- `SELL` 신호는 청산 우선 원칙 적용:
+  - 보유 포지션 수량(`positions.qty > 0`)을 우선 사용
+  - 이벤트/레버리지/노출도/손절폭 게이트로 SELL을 차단하지 않음(청산 허용)
+- `BUY` 리스크 검증의 분모(account base)는 현금만이 아니라 `equity = cash + currentPositionValue` 기준을 사용한다.
 
 ## 6. 주문 수량 산정 (`executeOrders`)
 
