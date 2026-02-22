@@ -23,11 +23,11 @@ export async function GET(req: Request) {
   const reqUrl = new URL(req.url);
   const publicOrigin = resolvePublicUrl({
     candidates: [
+      reqUrl.origin,
       envOptionalServer('NEXT_PUBLIC_APP_URL'),
       envOptionalServer('NEXT_PUBLIC_PUBLIC_URL'),
       envOptionalServer('PUBLIC_APP_URL'),
     ],
-    fallback: reqUrl.origin,
   });
   const code = reqUrl.searchParams.get('code');
   const oauthError = reqUrl.searchParams.get('error');

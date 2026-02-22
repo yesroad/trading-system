@@ -19,4 +19,3 @@ export * from './signal-failures.js';
 // Market Calendar Integration
 export * from './market-calendar.js';
 export * from './market-prices.js';
-export * from './trade-signal-drop-events.js';

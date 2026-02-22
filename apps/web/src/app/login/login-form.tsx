@@ -15,7 +15,7 @@ interface LoginFormProps {
 function buildAppUrl(appUrl: string): string {
   const runtimeOrigin = typeof window !== 'undefined' ? window.location.origin : undefined;
   return resolvePublicUrl({
-    candidates: [appUrl, runtimeOrigin],
+    candidates: [runtimeOrigin, appUrl],
     fallback: runtimeOrigin,
   });
 }
