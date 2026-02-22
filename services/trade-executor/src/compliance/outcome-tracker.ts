@@ -157,6 +157,12 @@ export async function trackCompletedTrades(): Promise<void> {
 
     logger.info(`Outcome 업데이트 대상 ACE 로그 발견`, { count: aceLogs.length });
 
+    let updatedCount = 0;
+    let noExitTradeCount = 0;
+    let pendingExitPriceCount = 0;
+    let incompleteDataCount = 0;
+    let errorCount = 0;
+
     // 2. 각 ACE 로그에 대해 청산 거래 확인
     for (const aceLog of aceLogs) {
       try {
@@ -167,6 +173,7 @@ export async function trackCompletedTrades(): Promise<void> {
 
         if (!aceLogId || !symbol || !execution) {
           logger.warn('ACE 로그 데이터 불완전', { aceLog });
+          incompleteDataCount += 1;
           continue;
         }
 
@@ -179,6 +186,7 @@ export async function trackCompletedTrades(): Promise<void> {
 
         if (!entryTimeFromExecution || !entryPriceFromExecution || !sizeFromExecution || !side) {
           logger.warn('Execution 데이터 불완전', { aceLogId, execution });
+          incompleteDataCount += 1;
           continue;
         }
 
@@ -202,6 +210,7 @@ export async function trackCompletedTrades(): Promise<void> {
             symbol,
             tradeId,
           });
+          incompleteDataCount += 1;
           continue;
         }
 
@@ -221,11 +230,12 @@ export async function trackCompletedTrades(): Promise<void> {
 
         if (tradesError) {
           logger.error('청산 거래 조회 실패', { aceLogId, symbol, error: tradesError });
+          errorCount += 1;
           continue;
         }
 
         if (!exitTrades || exitTrades.length === 0) {
-          logger.debug('청산 거래 없음', { aceLogId, symbol });
+          noExitTradeCount += 1;
           continue;
         }
 
@@ -234,11 +244,7 @@ export async function trackCompletedTrades(): Promise<void> {
           (trade) => hasValidFilledPrice(trade) && typeof trade.executed_at === 'string',
         );
         if (!exitTrade) {
-          logger.debug('청산 거래 체결가 미확정 - 다음 주기 재시도', {
-            aceLogId,
-            symbol,
-            candidates: exitTrades.length,
-          });
+          pendingExitPriceCount += 1;
           continue;
         }
 
@@ -251,6 +257,7 @@ export async function trackCompletedTrades(): Promise<void> {
             symbol,
             exitTrade,
           });
+          incompleteDataCount += 1;
           continue;
         }
 
@@ -281,13 +288,22 @@ export async function trackCompletedTrades(): Promise<void> {
           exitTax,
           exitReason: 'auto_detected', // 자동 감지
         });
+        updatedCount += 1;
       } catch (error) {
         const row = aceLog as AceLogRow;
         logger.error('Outcome 업데이트 중 에러', { aceLogId: row.id, error });
+        errorCount += 1;
       }
     }
 
-    logger.info('종료된 거래 Outcome 추적 완료');
+    logger.info('종료된 거래 Outcome 추적 완료', {
+      scannedCount: aceLogs.length,
+      updatedCount,
+      noExitTradeCount,
+      pendingExitPriceCount,
+      incompleteDataCount,
+      errorCount,
+    });
   } catch (error) {
     logger.error('Outcome 추적 중 에러', { error });
   }
