@@ -154,10 +154,18 @@ export interface DailyPnLResult {
   realizedPnL: Big;
   /** 미실현 손익 */
   unrealizedPnL: Big;
+  /** 현재 보유 포지션 평가 금액 */
+  positionValue: Big;
+  /** 계좌 크기 (현금 + 포지션 평가 금액) */
+  accountSize: Big;
   /** 총 손익 */
   totalPnL: Big;
   /** 총 손익 퍼센트 (계좌 대비) */
   totalPnLPct: Big;
+  /** 스냅샷 신선도 미충족 여부 */
+  snapshotStale: boolean;
+  /** 스냅샷 신선도 미충족 사유 */
+  snapshotStaleReasons: string[];
   /** 계산 시각 */
   calculatedAt: string;
 }

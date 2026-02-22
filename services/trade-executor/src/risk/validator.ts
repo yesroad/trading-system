@@ -65,7 +65,9 @@ async function loadOpenPositionQty(params: {
  * @param params - 리스크 검증 파라미터
  * @returns 종합 리스크 검증 결과
  */
-export async function validateTradeRisk(params: RiskValidationParams): Promise<RiskValidationResult> {
+export async function validateTradeRisk(
+  params: RiskValidationParams,
+): Promise<RiskValidationResult> {
   const { symbol, signalType, market, broker, entry, stopLoss, signalConfidence } = params;
   const isSellSignal = signalType === 'SELL';
 
@@ -91,7 +93,7 @@ export async function validateTradeRisk(params: RiskValidationParams): Promise<R
     // 1. 서킷 브레이커 체크
     // ========================================
     logger.debug('1. 서킷 브레이커 체크 중...');
-    const circuitBreakerState = await checkCircuitBreaker(broker);
+    const circuitBreakerState = await checkCircuitBreaker({ broker, market });
 
     if (circuitBreakerState.triggered) {
       violations.push('서킷 브레이커 발동 - 거래 중지');
@@ -141,7 +143,9 @@ export async function validateTradeRisk(params: RiskValidationParams): Promise<R
         }
       } else if (recommendation === 'reduce_size') {
         if (isSellSignal) {
-          warnings.push(`중위험 이벤트지만 SELL 신호이므로 포지션 축소 미적용: ${eventRisk.reason}`);
+          warnings.push(
+            `중위험 이벤트지만 SELL 신호이므로 포지션 축소 미적용: ${eventRisk.reason}`,
+          );
         } else {
           warnings.push(`중위험 이벤트로 포지션 크기 50% 축소: ${eventRisk.reason}`);
           logger.warn('중위험 이벤트로 포지션 크기 축소 예정', {
@@ -289,11 +293,15 @@ export async function validateTradeRisk(params: RiskValidationParams): Promise<R
       const maxStopLossLabel = market === 'CRYPTO' ? '15%' : '5%';
 
       if (stopLossPct.lt(0.005)) {
-        violations.push(`손절 폭이 너무 작습니다: ${stopLossPct.times(100).toFixed(2)}% (최소 0.5%)`);
+        violations.push(
+          `손절 폭이 너무 작습니다: ${stopLossPct.times(100).toFixed(2)}% (최소 0.5%)`,
+        );
       }
 
       if (stopLossPct.gt(maxStopLossPct)) {
-        violations.push(`손절 폭이 너무 큽니다: ${stopLossPct.times(100).toFixed(2)}% (최대 ${maxStopLossLabel})`);
+        violations.push(
+          `손절 폭이 너무 큽니다: ${stopLossPct.times(100).toFixed(2)}% (최대 ${maxStopLossLabel})`,
+        );
       }
     }
 
