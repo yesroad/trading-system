@@ -2,6 +2,7 @@ import { createLogger } from '@workspace/shared-utils';
 import { getSupabase } from './client.js';
 
 const logger = createLogger('db-client:market-prices');
+const DISABLED_SOURCE_KEYS = new Set<string>();
 
 type SupportedMarket = 'CRYPTO' | 'KRX' | 'US';
 
@@ -14,6 +15,10 @@ type PriceSource = {
 };
 
 type PriceRow = Record<string, unknown>;
+type QueryErrorLike = {
+  message?: string;
+  code?: string;
+};
 
 export type LatestStoredPrice = {
   price: string;
@@ -122,6 +127,28 @@ function parseAsOf(value: unknown): string | null {
   return null;
 }
 
+function sourceKey(source: PriceSource): string {
+  const filterKey = (source.filters ?? [])
+    .map((filter) => `${filter.column}=${filter.value}`)
+    .sort()
+    .join('&');
+
+  return [
+    source.table,
+    source.symbolColumn,
+    source.priceColumn,
+    source.timeColumn,
+    filterKey,
+  ].join('|');
+}
+
+function isUndefinedColumnError(error: QueryErrorLike): boolean {
+  if (error.code === '42703') return true;
+
+  const normalized = String(error.message ?? '').toLowerCase();
+  return normalized.includes('column') && normalized.includes('does not exist');
+}
+
 export async function getLatestStoredPrice(params: {
   market: string;
   symbol: string;
@@ -141,6 +168,11 @@ export async function getLatestStoredPrice(params: {
   let lastErrorMessage: string | null = null;
 
   for (const source of sources) {
+    const key = sourceKey(source);
+    if (DISABLED_SOURCE_KEYS.has(key)) {
+      continue;
+    }
+
     let query = supabase
       .from(source.table)
       .select(`${source.priceColumn},${source.timeColumn}`)
@@ -155,6 +187,22 @@ export async function getLatestStoredPrice(params: {
     const { data, error } = await query.order(source.timeColumn, { ascending: false }).limit(1).maybeSingle();
 
     if (error) {
+      const queryError = error as unknown as QueryErrorLike;
+      if (isUndefinedColumnError(queryError)) {
+        DISABLED_SOURCE_KEYS.add(key);
+        logger.info('현재가 조회 소스 스키마 불일치 자동 비활성화', {
+          market,
+          symbol,
+          table: source.table,
+          symbolColumn: source.symbolColumn,
+          timeColumn: source.timeColumn,
+          priceColumn: source.priceColumn,
+          error: queryError.message ?? 'unknown',
+          code: queryError.code ?? null,
+        });
+        continue;
+      }
+
       lastErrorMessage = `${source.table}.${source.timeColumn}: ${error.message}`;
       logger.warn('현재가 조회 소스 실패', {
         market,
