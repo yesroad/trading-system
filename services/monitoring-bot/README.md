@@ -36,6 +36,7 @@ yarn lint
   - 해당 시장 장중 상태
 - 최근 10분 내 `circuit_breaker` (`risk_events`)
 - 최근 1시간 거래 실패율 CRIT (`trades`)
+  - `simulated`, 최소주문금액 미달, 잔고부족, 상장폐지/마켓없음, `circuit_breaker_liquidation` 실패는 오탐 방지를 위해 집계 제외
 - 최근 24시간 신호 생성 실패율 CRIT (`signal_failures`)
   - 단, 최근 24시간 `BUY/SELL` 표본이 20건 미만이면 오탐 방지를 위해 알림 미발송
   - `validation_failed`만 존재하는 경우(장애성 실패 없음) 알림 미발송
