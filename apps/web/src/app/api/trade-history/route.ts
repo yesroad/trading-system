@@ -10,19 +10,20 @@ export const runtime = 'nodejs';
 let supabase: ReturnType<typeof createClient> | null = null;
 
 type JsonRecord = Record<string, unknown>;
+type MarketCode = 'CRYPTO' | 'KR' | 'US';
 
 type TradeExecutionRow = {
   id: Nullable<string>;
   broker: Nullable<string>;
+  market: Nullable<string>;
   symbol: Nullable<string>;
   side: Nullable<string>;
   status: Nullable<string>;
-  quantity: Nullable<number | string>;
+  qty: Nullable<number | string>;
   price: Nullable<number | string>;
-  executed_qty: Nullable<number | string>;
-  executed_price: Nullable<number | string>;
   metadata: unknown;
   created_at: Nullable<string>;
+  executed_at: Nullable<string>;
 };
 
 function getSupabase() {
@@ -55,11 +56,46 @@ function toMetadata(value: unknown): JsonRecord {
 }
 
 function toTradeSide(value: unknown): 'BUY' | 'SELL' {
-  return value === 'SELL' ? 'SELL' : 'BUY';
+  return String(value ?? '')
+    .trim()
+    .toUpperCase() === 'SELL'
+    ? 'SELL'
+    : 'BUY';
 }
 
-function toMarket(value: unknown): string | null {
-  return typeof value === 'string' ? value : null;
+function normalizeMarket(raw: unknown): MarketCode | null {
+  const value = String(raw ?? '')
+    .trim()
+    .toUpperCase();
+  if (!value) return null;
+  if (value === 'CRYPTO' || value === 'COIN') return 'CRYPTO';
+  if (value === 'KR' || value === 'KRX' || value === 'KOREA') return 'KR';
+  if (value === 'US' || value === 'USA' || value === 'NASDAQ' || value === 'NYSE') return 'US';
+  return null;
+}
+
+function inferMarketFromSymbol(symbolRaw: Nullable<string>): MarketCode | null {
+  const symbol = String(symbolRaw ?? '')
+    .trim()
+    .toUpperCase();
+  if (!symbol) return null;
+  if (symbol.startsWith('KRW-')) return 'CRYPTO';
+  if (symbol.startsWith('KRX:') || /^\d{6}$/.test(symbol)) return 'KR';
+  return 'US';
+}
+
+function resolveMarket(params: {
+  market: Nullable<string>;
+  symbol: Nullable<string>;
+  metadata: JsonRecord;
+}): MarketCode | null {
+  const fromColumn = normalizeMarket(params.market);
+  if (fromColumn) return fromColumn;
+
+  const fromMetadata = normalizeMarket(params.metadata.market);
+  if (fromMetadata) return fromMetadata;
+
+  return inferMarketFromSymbol(params.symbol);
 }
 
 export async function GET(req: Request) {
@@ -68,15 +104,22 @@ export async function GET(req: Request) {
     if (auth instanceof NextResponse) return auth;
 
     const url = new URL(req.url);
-    const market = url.searchParams.get('market');
+    const market = normalizeMarket(url.searchParams.get('market'));
     const broker = url.searchParams.get('broker');
+
+    if (url.searchParams.get('market') && !market) {
+      return NextResponse.json(
+        { error: { message: 'Invalid market parameter (CRYPTO | KR | US)' } },
+        { status: 400 },
+      );
+    }
 
     const client = getSupabase();
 
     // 기본 쿼리
     let query = client
-      .from('trade_executions')
-      .select('*')
+      .from('trades')
+      .select('id,broker,market,symbol,side,status,qty,price,metadata,created_at,executed_at')
       .order('created_at', { ascending: false })
       .limit(100);
 
@@ -88,33 +131,40 @@ export async function GET(req: Request) {
     const { data, error } = await query;
 
     if (error) {
-      throw new Error(`trade_executions 조회 실패: ${error.message}`);
+      throw new Error(`trades 조회 실패: ${error.message}`);
     }
 
-    // Metadata에서 market 추출
+    // trades 스키마를 기준으로 응답 구성 (기존 DTO 필드명 유지)
     const rows = (data ?? []) as TradeExecutionRow[];
     const trades: TradeExecutionDTO[] = rows.map((row) => {
       const metadata = toMetadata(row.metadata);
+      const normalizedMarket = resolveMarket({
+        market: row.market,
+        symbol: row.symbol,
+        metadata,
+      });
+      const qty = toSafeNumber(row.qty);
+      const price = toSafeNumber(row.price);
+      const createdAt = row.executed_at ?? row.created_at ?? '';
+
       return {
         id: row.id ?? '',
         broker: row.broker ?? '',
         symbol: row.symbol ?? '',
         side: toTradeSide(row.side),
         status: row.status ?? '',
-        quantity: toSafeNumber(row.quantity),
-        price: toSafeNumber(row.price),
-        executed_qty: toSafeNumber(row.executed_qty),
-        executed_price: toSafeNumber(row.executed_price),
-        market: toMarket(metadata.market),
+        quantity: qty,
+        price,
+        executed_qty: qty,
+        executed_price: price,
+        market: normalizedMarket,
         metadata,
-        created_at: row.created_at ?? '',
+        created_at: createdAt,
       };
     });
 
-    // Market 필터 (프론트엔드)
-    const filtered = market
-      ? trades.filter((t) => t.market?.toUpperCase() === market.toUpperCase())
-      : trades;
+    // Market 필터 (응답 기준)
+    const filtered = market ? trades.filter((trade) => trade.market === market) : trades;
 
     const response: TradeHistoryResponse = {
       trades: filtered,

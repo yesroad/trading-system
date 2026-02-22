@@ -1,6 +1,7 @@
 import { createLogger, type Nullable } from '@workspace/shared-utils';
 import { env } from '../config/env.js';
 import { sendTelegram } from '../alert/sendTelegram.js';
+import { shouldSendAlert, recordAlertSent } from '../alert/alertCooldown.js';
 import { marketLabel, toKstDisplay } from '../utils/time.js';
 import {
   fetchSymbolCatalogRows,
@@ -10,6 +11,7 @@ import {
   type NotificationEventRow,
   type SymbolCatalogRow,
 } from '../db/queries.js';
+import type { AlertEvent } from '../types/status.js';
 
 const logger = createLogger('monitoring-bot:notification-events');
 
@@ -253,6 +255,53 @@ function levelEmoji(level: 'INFO' | 'WARNING' | 'ERROR'): string {
   return '✅';
 }
 
+function toAlertMarket(
+  market: 'KRX' | 'US' | 'CRYPTO' | 'GLOBAL',
+): AlertEvent['market'] {
+  if (market === 'KRX') return 'KR';
+  return market;
+}
+
+function buildLiquidationAlertKey(
+  row: NotificationEventRow,
+  payload: Record<string, unknown>,
+): string {
+  const rawFailed = payload.failedSymbols;
+  if (Array.isArray(rawFailed)) {
+    const symbols = rawFailed
+      .map((item) => (typeof item === 'string' ? item.trim().toUpperCase() : ''))
+      .filter(Boolean);
+    if (symbols.length > 0) {
+      return symbols.sort().join(',');
+    }
+  }
+
+  const normalizedMessage = row.message
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+  return normalizedMessage || 'LIQUIDATION';
+}
+
+function buildCooldownAlertEvent(row: NotificationEventRow): Nullable<AlertEvent> {
+  const eventType = toEventType(row);
+  if (eventType !== 'LIQUIDATION') return null;
+
+  const payload = resolveEventPayload(row);
+  const market = pickMarketFromPayload(row, payload);
+  const key = buildLiquidationAlertKey(row, payload);
+
+  return {
+    level: normalizeLevel(row.level) === 'ERROR' ? 'CRIT' : 'WARN',
+    category: 'notification_event',
+    market: toAlertMarket(market),
+    title: `LIQUIDATION:${key}`,
+    message: row.message,
+    at: row.created_at,
+    service: 'notification-events',
+  };
+}
+
 function formatExternalNotification(
   row: NotificationEventRow,
   catalogMap: Map<string, SymbolCatalogRow>,
@@ -383,11 +432,25 @@ export async function checkNotificationEvents(): Promise<{
         continue;
       }
 
+      const cooldownEvent = buildCooldownAlertEvent(row);
+      if (cooldownEvent) {
+        const decision = shouldSendAlert(cooldownEvent);
+        if (!decision.send) {
+          await markNotificationEventSent(row.id);
+          skipped += 1;
+          continue;
+        }
+      }
+
       const text = formatExternalNotification(row, catalogMap);
       const level = normalizeLevel(row.level);
 
       await sendTelegram(text, { isCriticalRepeat: level === 'ERROR' });
       await markNotificationEventSent(row.id);
+
+      if (cooldownEvent) {
+        recordAlertSent(cooldownEvent);
+      }
       sent += 1;
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);

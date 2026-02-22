@@ -6,6 +6,7 @@ export interface RiskEventDTO {
   violation_details: Record<string, unknown> | null;
   severity: 'low' | 'medium' | 'high' | 'critical';
   created_at: string;
+  market: 'CRYPTO' | 'KR' | 'US' | null;
 }
 
 export interface RiskEventsResponse {

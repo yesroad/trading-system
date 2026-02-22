@@ -240,11 +240,21 @@ function isAboveMinQty(qty: Big, minQty: number): boolean {
 
 function isNonActionableLiquidationError(message: string | undefined): boolean {
   if (!message) return false;
+  const normalized = message.replace(/\s+/g, '').toLowerCase();
 
   return (
-    message.includes('주문 가능한 최소금액은 5000KRW') ||
-    message.includes('다음 마켓에 없는 종목') ||
-    message.includes('주문 가능한 금액(')
+    normalized.includes('주문가능한최소금액') ||
+    normalized.includes('최소금액은5000krw') ||
+    normalized.includes('최소주문금액') ||
+    normalized.includes('다음마켓에없는종목') ||
+    normalized.includes('주문가능한금액(') ||
+    normalized.includes('주문가능한금액이부족') ||
+    normalized.includes('잔고가부족') ||
+    normalized.includes('insufficientbalance') ||
+    normalized.includes('insufficientfunds') ||
+    normalized.includes('minimumordernotional') ||
+    normalized.includes('minimumorderamount') ||
+    normalized.includes('marketnotfound')
   );
 }
 

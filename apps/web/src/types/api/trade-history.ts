@@ -8,7 +8,7 @@ export interface TradeExecutionDTO {
   price: number;
   executed_qty: number;
   executed_price: number;
-  market: string | null;
+  market: 'CRYPTO' | 'KR' | 'US' | null;
   metadata: Record<string, unknown>;
   created_at: string;
 }
