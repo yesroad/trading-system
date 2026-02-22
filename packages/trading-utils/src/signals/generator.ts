@@ -1,10 +1,14 @@
 import Big from 'big.js';
-import { createLogger } from '@workspace/shared-utils';
+import { DateTime } from 'luxon';
+import { createLogger, nowIso } from '@workspace/shared-utils';
 import { insertTradingSignal } from '@workspace/db-client';
 import { calculateATRStopLoss, calculateATRStopLossShort } from '@workspace/trading-utils';
 import type {
-  SignalGenerationParams,
   GeneratedSignal,
+  SignalGenerationFailure,
+  SignalGenerationOutcome,
+  SignalGenerationParams,
+  SignalGenerationFailureType,
   SignalPrices,
   TechnicalSnapshot,
 } from './types.js';
@@ -13,6 +17,12 @@ import { calculateTechnicalConfidence, blendConfidence } from './confidence-engi
 import { validateSignal } from './validator.js';
 
 const logger = createLogger('signal-generator');
+const AI_MIN_CONFIDENCE = 0.4;
+const CANDLE_FRESHNESS_MINUTES: Record<SignalGenerationParams['market'], number> = {
+  CRYPTO: 36 * 60,
+  KRX: 96 * 60,
+  US: 96 * 60,
+};
 
 function resolveAnalysisPrice(priceAtAnalysis: string, currentPrice: Big): Big {
   let parseError: string | null = null;
@@ -32,6 +42,49 @@ function resolveAnalysisPrice(priceAtAnalysis: string, currentPrice: Big): Big {
     parseError,
   });
   return currentPrice;
+}
+
+function createFailure(params: {
+  failureType: SignalGenerationFailureType;
+  failureCode: SignalGenerationFailure['failureCode'];
+  failureReason: string;
+  failureMeta?: Record<string, unknown>;
+}): SignalGenerationFailure {
+  return {
+    failureType: params.failureType,
+    failureCode: params.failureCode,
+    failureReason: params.failureReason,
+    failureMeta: params.failureMeta,
+  };
+}
+
+function inferFailureTypeByCodes(codes: SignalGenerationFailure['failureCode'][]): SignalGenerationFailureType {
+  if (codes.includes('ATR_MISSING') || codes.includes('INDICATOR_INSUFFICIENT') || codes.includes('CANDLE_STALE')) {
+    return 'insufficient_technical_data';
+  }
+  return 'validation_failed';
+}
+
+function resolveCandleAgeMinutes(snapshot: TechnicalSnapshot): number | null {
+  if (typeof snapshot.candleAgeMinutes === 'number' && Number.isFinite(snapshot.candleAgeMinutes)) {
+    return snapshot.candleAgeMinutes;
+  }
+
+  if (!snapshot.latestCandleAt) {
+    return null;
+  }
+
+  const parsed = DateTime.fromISO(snapshot.latestCandleAt, { setZone: true });
+  if (!parsed.isValid) {
+    return null;
+  }
+
+  const minutes = DateTime.utc().diff(parsed.toUTC(), 'minutes').minutes;
+  if (!Number.isFinite(minutes)) {
+    return null;
+  }
+
+  return Math.max(0, Math.floor(minutes));
 }
 
 /**
@@ -126,9 +179,9 @@ function calculateSignalPrices(params: {
  * @param params - 신호 생성 파라미터
  * @returns 생성된 신호 또는 null (생성 실패 시)
  */
-export async function generateSignalFromAIAnalysis(
+export async function generateSignalFromAIAnalysisWithDiagnostics(
   params: SignalGenerationParams
-): Promise<GeneratedSignal | null> {
+): Promise<SignalGenerationOutcome> {
   logger.info('신호 생성 시작', {
     symbol: params.symbol,
     market: params.market,
@@ -138,20 +191,47 @@ export async function generateSignalFromAIAnalysis(
 
   // 1. AI 신호 필터링
   if (params.aiDecision === 'SKIP') {
+    const failure = createFailure({
+      failureType: 'validation_failed',
+      failureCode: 'AI_DECISION_SKIP',
+      failureReason: 'AI 결정이 SKIP입니다',
+      failureMeta: {
+        aiDecision: params.aiDecision,
+      },
+    });
+
     logger.info('AI 결정이 SKIP - 신호 생성 건너뜀', {
       symbol: params.symbol,
       aiAnalysisId: params.aiAnalysisId,
+      failCode: failure.failureCode,
     });
-    return null;
+    return {
+      signal: null,
+      failure,
+    };
   }
 
-  if (params.aiConfidence < 0.4) {
+  if (params.aiConfidence < AI_MIN_CONFIDENCE) {
+    const failure = createFailure({
+      failureType: 'validation_failed',
+      failureCode: 'AI_CONFIDENCE_BELOW_MIN',
+      failureReason: `AI 신뢰도가 최소값(${AI_MIN_CONFIDENCE})보다 낮습니다`,
+      failureMeta: {
+        aiConfidence: params.aiConfidence,
+        minAiConfidence: AI_MIN_CONFIDENCE,
+      },
+    });
+
     logger.info('AI 신뢰도 너무 낮음 - 신호 생성 건너뜀', {
       symbol: params.symbol,
       aiConfidence: params.aiConfidence,
-      threshold: 0.4,
+      threshold: AI_MIN_CONFIDENCE,
+      failCode: failure.failureCode,
     });
-    return null;
+    return {
+      signal: null,
+      failure,
+    };
   }
 
   try {
@@ -164,10 +244,56 @@ export async function generateSignalFromAIAnalysis(
 
     // 3. ATR 확인 (필수)
     if (!technicalSnapshot.atr) {
+      const failure = createFailure({
+        failureType: 'atr_missing',
+        failureCode: 'ATR_MISSING',
+        failureReason: 'ATR 데이터가 없어 손절가 계산이 불가능합니다',
+        failureMeta: {
+          latestCandleAt: technicalSnapshot.latestCandleAt ?? null,
+          candleAgeMinutes: resolveCandleAgeMinutes(technicalSnapshot),
+        },
+      });
+
       logger.warn('ATR 데이터 없음 - 신호 생성 불가', {
         symbol: params.symbol,
+        failCode: failure.failureCode,
+        latestCandleAt: technicalSnapshot.latestCandleAt ?? null,
+        candleAgeMinutes: resolveCandleAgeMinutes(technicalSnapshot),
       });
-      return null;
+      return {
+        signal: null,
+        failure,
+      };
+    }
+
+    const candleAgeMinutes = resolveCandleAgeMinutes(technicalSnapshot);
+    const maxCandleAgeMinutes = CANDLE_FRESHNESS_MINUTES[params.market];
+    if (candleAgeMinutes !== null && candleAgeMinutes > maxCandleAgeMinutes) {
+      const failure = createFailure({
+        failureType: 'insufficient_technical_data',
+        failureCode: 'CANDLE_STALE',
+        failureReason: `캔들 데이터가 지연되었습니다 (${candleAgeMinutes}분 > 허용 ${maxCandleAgeMinutes}분)`,
+        failureMeta: {
+          latestCandleAt: technicalSnapshot.latestCandleAt ?? null,
+          candleAgeMinutes,
+          maxCandleAgeMinutes,
+          market: params.market,
+        },
+      });
+
+      logger.warn('캔들 신선도 미충족 - 신호 생성 중단', {
+        symbol: params.symbol,
+        market: params.market,
+        latestCandleAt: technicalSnapshot.latestCandleAt ?? null,
+        candleAgeMinutes,
+        maxCandleAgeMinutes,
+        failCode: failure.failureCode,
+      });
+
+      return {
+        signal: null,
+        failure,
+      };
     }
 
     // 4. 기술적 신뢰도 계산
@@ -213,11 +339,42 @@ export async function generateSignalFromAIAnalysis(
     });
 
     if (!validation.valid) {
+      const primaryFailureCode = validation.failureCodes[0] ?? 'VALIDATION_FAILED';
+      const failureType = inferFailureTypeByCodes(validation.failureCodes);
+      const failure = createFailure({
+        failureType,
+        failureCode: primaryFailureCode,
+        failureReason: validation.violations[0] ?? '신호 검증 실패',
+        failureMeta: {
+          failCodes: validation.failureCodes,
+          violations: validation.violations,
+          riskRewardRatio: validation.riskRewardRatio?.toFixed(4) ?? null,
+          stopLossPct: validation.stopLossPct?.times(100).toFixed(4) ?? null,
+          aiDecision: params.aiDecision,
+          aiConfidence: params.aiConfidence,
+          finalConfidence,
+          latestCandleAt: technicalSnapshot.latestCandleAt ?? null,
+          candleAgeMinutes,
+        },
+      });
+
       logger.warn('신호 검증 실패 - 생성 중단', {
         symbol: params.symbol,
+        market: params.market,
+        aiDecision: params.aiDecision,
+        aiConfidence: params.aiConfidence,
+        finalConfidence,
+        riskRewardRatio: validation.riskRewardRatio?.toFixed(4) ?? null,
+        stopLossPct: validation.stopLossPct?.times(100).toFixed(4) ?? null,
+        latestCandleAt: technicalSnapshot.latestCandleAt ?? null,
+        candleAgeMinutes,
+        failCodes: validation.failureCodes,
         violations: validation.violations,
       });
-      return null;
+      return {
+        signal: null,
+        failure,
+      };
     }
 
     logger.info('신호 검증 통과', {
@@ -271,6 +428,8 @@ export async function generateSignalFromAIAnalysis(
       })),
       atr: technicalSnapshot.atr.toString(),
       currentPrice: technicalSnapshot.currentPrice.toString(),
+      latestCandleAt: technicalSnapshot.latestCandleAt ?? null,
+      candleAgeMinutes: candleAgeMinutes,
       calculatedAt: technicalSnapshot.calculatedAt,
     };
 
@@ -313,16 +472,44 @@ export async function generateSignalFromAIAnalysis(
       reason,
       indicators,
       ai_analysis_id: params.aiAnalysisId,
-      created_at: new Date().toISOString(),
+      created_at: nowIso(),
     };
 
-    return generatedSignal;
+    return {
+      signal: generatedSignal,
+      failure: null,
+    };
   } catch (error) {
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    const failure = createFailure({
+      failureType: 'error',
+      failureCode: 'SIGNAL_GENERATION_ERROR',
+      failureReason: errorMessage,
+      failureMeta: {
+        name: error instanceof Error ? error.name : 'UnknownError',
+        stack: error instanceof Error ? error.stack : undefined,
+      },
+    });
+
     logger.error('신호 생성 중 에러 발생', {
       symbol: params.symbol,
       market: params.market,
       error,
+      failCode: failure.failureCode,
     });
-    return null;
+    return {
+      signal: null,
+      failure,
+    };
   }
+}
+
+/**
+ * 하위 호환용 래퍼: 기존 인터페이스 유지
+ */
+export async function generateSignalFromAIAnalysis(
+  params: SignalGenerationParams
+): Promise<GeneratedSignal | null> {
+  const outcome = await generateSignalFromAIAnalysisWithDiagnostics(params);
+  return outcome.signal;
 }

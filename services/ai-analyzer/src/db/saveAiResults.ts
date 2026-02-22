@@ -2,7 +2,7 @@ import { supabase } from '../supabase.js';
 import type { Market } from '../config/markets.js';
 import type { MarketMode } from '../config/schedule.js';
 import type { AiLLMResult } from '../llm/resultSchema.js';
-import { generateSignalFromAIAnalysis } from '@workspace/trading-utils';
+import { generateSignalFromAIAnalysisWithDiagnostics } from '@workspace/trading-utils';
 import { logSignalGenerationFailure } from '@workspace/db-client';
 
 type RiskLevel = 'LOW' | 'MEDIUM' | 'HIGH';
@@ -122,7 +122,7 @@ export async function saveAiResults(
       }
 
       try {
-        const signal = await generateSignalFromAIAnalysis({
+        const outcome = await generateSignalFromAIAnalysisWithDiagnostics({
           aiAnalysisId: String(aiAnalysisId),
           symbol,
           market,
@@ -132,6 +132,7 @@ export async function saveAiResults(
           priceAtAnalysis: '0', // 현재가를 사용하므로 임시값
           aiReasoning: summary,
         });
+        const signal = outcome.signal;
 
         if (signal) {
           signalCount++;
@@ -141,12 +142,25 @@ export async function saveAiResults(
         } else {
           // 신호 생성 실패 - 추적 기록
           skipCount++;
+          const failure = outcome.failure;
+          const failureCode = failure?.failureCode ?? 'VALIDATION_FAILED';
+          const failureReason = failure?.failureReason ?? '신호 검증 실패 또는 기술적 지표 부족';
+          const failureType = failure?.failureType ?? 'validation_failed';
+
+          console.warn(
+            `[Signal] 신호 생성 실패 | symbol=${symbol} | code=${failureCode} | type=${failureType} | reason=${failureReason}`,
+          );
+
           await logSignalGenerationFailure({
             aiAnalysisId: String(aiAnalysisId),
             symbol,
             market,
-            failureReason: '신호 검증 실패 또는 기술적 지표 부족',
-            failureType: 'validation_failed',
+            failureReason: `[${failureCode}] ${failureReason}`,
+            failureType,
+            errorDetails: {
+              failureCode,
+              ...(failure?.failureMeta ?? {}),
+            },
           }).catch((err) => {
             console.error(`[Signal] 실패 추적 기록 오류`, err);
           });

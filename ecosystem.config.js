@@ -133,7 +133,7 @@ module.exports = {
       args: [
         'portfolio-signal',
         '--symbols',
-        'KRW-BTC',
+        'KRW-BTC,KRW-ETH,KRW-XRP,KRW-SOL,KRW-ADA',
         '--crypto-strategy',
         'bb-squeeze',
         '--spy-filter',

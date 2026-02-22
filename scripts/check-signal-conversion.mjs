@@ -2,7 +2,7 @@
 
 import { createClient } from '@supabase/supabase-js';
 import '@workspace/shared-utils/env-loader';
-import { envNumber, requireEnv } from '@workspace/shared-utils';
+import { envNumber, requireEnv, sleep } from '@workspace/shared-utils';
 import { DateTime } from 'luxon';
 
 function parseLookbackMinutes(raw) {
@@ -23,6 +23,23 @@ function countBy(items, keyFn) {
   return out;
 }
 
+function isRecord(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function extractFailureCode(row) {
+  if (isRecord(row.error_details) && typeof row.error_details.failureCode === 'string') {
+    return row.error_details.failureCode;
+  }
+
+  if (typeof row.failure_reason === 'string') {
+    const match = row.failure_reason.match(/^\[([A-Z0-9_]+)\]/);
+    if (match) return match[1];
+  }
+
+  return String(row.failure_type ?? 'UNKNOWN');
+}
+
 function countByMarketDecision(rows) {
   const out = {};
   for (const row of rows) {
@@ -38,9 +55,23 @@ async function fetchPaged(from, baseQuery) {
   const pageSize = 1000;
   const all = [];
   for (let offset = 0; ; offset += pageSize) {
-    const { data, error } = await baseQuery(from).range(offset, offset + pageSize - 1);
-    if (error) throw new Error(error.message);
-    const rows = data ?? [];
+    let rows = [];
+    let lastError = null;
+
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      const { data, error } = await baseQuery(from).range(offset, offset + pageSize - 1);
+      if (!error) {
+        rows = data ?? [];
+        lastError = null;
+        break;
+      }
+      lastError = error;
+      await sleep(attempt * 300);
+    }
+
+    if (lastError) {
+      throw new Error(lastError.message);
+    }
     all.push(...rows);
     if (rows.length < pageSize) break;
   }
@@ -85,7 +116,7 @@ async function main() {
   const failureRows = await fetchPaged(sb, (client) =>
     client
       .from('signal_generation_failures')
-      .select('id, ai_analysis_id, market, symbol, failure_type, created_at')
+      .select('id, ai_analysis_id, market, symbol, failure_type, failure_reason, error_details, created_at')
       .gte('created_at', fromIso)
       .lte('created_at', toIso)
       .order('created_at', { ascending: false }),
@@ -173,6 +204,7 @@ async function main() {
     failures: {
       totalCreatedInWindow: failureRows.length,
       byType: countBy(failureRows, (row) => String(row.failure_type ?? 'UNKNOWN')),
+      byCode: countBy(failureRows, (row) => extractFailureCode(row)),
       uniqueAiAnalysisIds: failedAiIds.size,
     },
     conversion: {
