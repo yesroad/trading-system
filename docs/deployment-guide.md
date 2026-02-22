@@ -1,7 +1,7 @@
 # Trading System 배포 가이드
 
 **기준일:** 2026-02-21
-**대상:** 코인 자동매매 (KRW-BTC, Upbit) — 최소 구성 + AI 분석 선택 구성
+**대상:** 코인 자동매매 (Upbit, KRW 주요 종목) — 최소 구성 + AI 분석 선택 구성
 
 ---
 
@@ -9,7 +9,7 @@
 
 ```
 [상시 수집]
-upbit-collector  → upbit_candles (KRW-BTC 시세)
+upbit-collector  → upbit_candles (KRW 주요 종목 시세)
 yf-collector     → yf_candles (SPY 필터용)
        ↓
 
@@ -32,7 +32,7 @@ monitoring-daily-report (1일 1회) → Telegram
 
 | 서비스                    | 역할               | 실행 방식      |
 | ------------------------- | ------------------ | -------------- |
-| `upbit-collector`         | BTC 시세 수집      | 24시간 루프    |
+| `upbit-collector`         | 코인 시세 수집     | 24시간 루프    |
 | `yf-collector`            | SPY 시세 수집      | 루프 (US 장중) |
 | `trade-executor`          | 신호 감지 → 실주문 | 24시간 루프    |
 | `portfolio-signal`        | 매매 신호 생성     | cron 30분      |
@@ -95,8 +95,8 @@ SUPABASE_URL=https://xxx.supabase.co
 SUPABASE_KEY=your_supabase_key
 UPBIT_ACCESS_KEY=your_upbit_access_key
 UPBIT_SECRET_KEY=your_upbit_secret_key
-# BTC만 수집 (트래픽/DB 절약)
-UPBIT_TOP_N=1
+# 코인 후보 수집 (운영 정책에 맞춰 조정)
+UPBIT_TOP_N=20
 ```
 
 **`services/yf-collector/.env`**
@@ -202,11 +202,22 @@ pm2 logs ai-analyzer
 # 수동으로 신호 생성 테스트 (dry-run)
 cd services/backtest-engine
 node dist/cli.js portfolio-signal \
-  --symbols "KRW-BTC" \
+  --symbols "KRW-BTC,KRW-ETH,KRW-XRP,KRW-SOL,KRW-ADA" \
   --crypto-strategy bb-squeeze \
   --spy-filter --symbol-ma-filter \
   --dry-run
 ```
+
+---
+
+### 2-7. 포트폴리오 신호 기본 정책 (실전)
+
+- `portfolio-signal` 코인 심볼 기본값: `KRW-BTC,KRW-ETH,KRW-XRP,KRW-SOL,KRW-ADA`
+- 심볼 MA 필터는 코인만 `MA20`으로 완화 적용
+- 캔들 신선도 체크:
+  - 코인(upbit): 최신 캔들 36시간 이내
+  - 주식(kis/yf): 최신 캔들 96시간 이내
+- 신선도 미충족 시 신호 생성 대신 차단(HOLD) 로그 출력
 
 ---
 

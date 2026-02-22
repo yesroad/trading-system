@@ -98,6 +98,9 @@ node dist/cli.js portfolio-wf \
 --symbol-ma-period 50         심볼별 MA 기간 (50 최적, 20은 과도 필터)
 ```
 
+> 운영 `portfolio-signal` 실행 시 코인(CRYPTO)은 신호 공급 개선을 위해 `MA20`을 우선 적용하고,
+> KRX/US는 `--symbol-ma-period` 값을 그대로 사용한다.
+
 ### Enhanced MA 파라미터
 ```
 --short-ma 10         단기 이평선

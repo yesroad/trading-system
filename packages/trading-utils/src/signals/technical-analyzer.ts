@@ -1,4 +1,5 @@
 import Big from 'big.js';
+import { DateTime } from 'luxon';
 import { getSupabase } from '@workspace/db-client';
 import { createLogger, nowIso } from '@workspace/shared-utils';
 import {
@@ -35,6 +36,24 @@ const CANDLE_SOURCES: Record<Market, CandleSource[]> = {
     { table: 'equity_bars', symbolColumn: 'symbol', timeColumn: 'ts' },
   ],
 };
+
+function calculateCandleAgeMinutes(latestCandleAt: string | null): number | null {
+  if (!latestCandleAt) {
+    return null;
+  }
+
+  const parsed = DateTime.fromISO(latestCandleAt, { setZone: true });
+  if (!parsed.isValid) {
+    return null;
+  }
+
+  const ageMinutes = DateTime.utc().diff(parsed.toUTC(), 'minutes').minutes;
+  if (!Number.isFinite(ageMinutes)) {
+    return null;
+  }
+
+  return Math.max(0, Math.floor(ageMinutes));
+}
 
 /**
  * 캔들 데이터 조회
@@ -151,7 +170,13 @@ export async function analyzeTechnicalIndicators(params: {
   }
 
   // 현재가 (마지막 캔들의 종가)
-  const currentPrice = new Big(candles[candles.length - 1].close);
+  const latestCandle = candles[candles.length - 1];
+  const currentPrice = new Big(latestCandle.close);
+  const latestCandleAt =
+    typeof latestCandle.time === 'string'
+      ? latestCandle.time
+      : latestCandle.time.toISOString();
+  const candleAgeMinutes = calculateCandleAgeMinutes(latestCandleAt);
 
   // 2. 이동평균 계산
   let sma20: Big | null = null;
@@ -255,6 +280,8 @@ export async function analyzeTechnicalIndicators(params: {
     supportResistance,
     atr,
     currentPrice,
+    latestCandleAt,
+    candleAgeMinutes,
     calculatedAt: nowIso(),
   };
 
@@ -271,6 +298,8 @@ export async function analyzeTechnicalIndicators(params: {
       supportResistance: supportResistance.length > 0,
       atr: atr !== null,
     },
+    latestCandleAt,
+    candleAgeMinutes,
   });
 
   return snapshot;

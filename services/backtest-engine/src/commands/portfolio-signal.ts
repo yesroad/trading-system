@@ -49,6 +49,13 @@ interface SymbolSignalResult {
   latestDate: string;
 }
 
+const CRYPTO_SYMBOL_MA_PERIOD = 20;
+const CANDLE_FRESHNESS_HOURS_BY_SOURCE: Record<'upbit' | 'kis' | 'yf', number> = {
+  upbit: 36,
+  kis: 96,
+  yf: 96,
+};
+
 /**
  * 포트폴리오 단위 실전 신호 생성
  *
@@ -69,7 +76,9 @@ export async function runPortfolioSignal(options: PortfolioSignalOptions): Promi
   console.log(`기준일: ${today}`);
   console.log(`로드 기간: 최근 ${options.lookbackDays}일`);
   console.log(`SPY 레짐 필터: ${options.useSPYFilter ? 'ON' : 'OFF'}`);
-  if (options.symbolMaFilter) console.log(`심볼 MA 필터: MA${options.symbolMaPeriod}`);
+  if (options.symbolMaFilter) {
+    console.log(`심볼 MA 필터: CRYPTO=MA${CRYPTO_SYMBOL_MA_PERIOD} | KRX/US=MA${options.symbolMaPeriod}`);
+  }
   const allSame = options.usStrategy === options.cryptoStrategy &&
     options.cryptoStrategy === options.krxStrategy;
   if (allSame) {
@@ -116,7 +125,35 @@ export async function runPortfolioSignal(options: PortfolioSignalOptions): Promi
     const latestCandle = candles[candles.length - 1]!;
     const currentPrice = latestCandle.close;
     const latestDate = latestCandle.candleTime.slice(0, 10);
+    const freshness = evaluateCandleFreshness(latestCandle.candleTime, source);
     console.log(`   캔들: ${candles.length}개 | 최근: ${latestDate} | 종가: ${currentPrice.toFixed(2)}`);
+
+    if (!freshness.fresh) {
+      const ageText =
+        freshness.ageHours === null ? '알 수 없음' : `${freshness.ageHours.toFixed(1)}h`;
+      logger.warn('캔들 신선도 미충족', {
+        symbol,
+        market,
+        source,
+        latestCandleAt: latestCandle.candleTime,
+        candleAgeHours: freshness.ageHours,
+        maxAgeHours: freshness.maxAgeHours,
+      });
+      console.log(
+        `   ⚠️ 캔들 신선도 미충족: age=${ageText}, 허용=${freshness.maxAgeHours}h → HOLD\n`,
+      );
+      results.push(
+        makeBlockedResult(
+          symbol,
+          market,
+          stratName,
+          `캔들 지연 (${ageText} > ${freshness.maxAgeHours}h)`,
+          currentPrice,
+          latestDate,
+        ),
+      );
+      continue;
+    }
 
     // SPY 레짐 차단 (코인/국장은 레짐 무관)
     if (spyBlocked && source === 'yf') {
@@ -127,7 +164,7 @@ export async function runPortfolioSignal(options: PortfolioSignalOptions): Promi
 
     // 심볼 MA 필터
     if (options.symbolMaFilter) {
-      const maPeriod = options.symbolMaPeriod;
+      const maPeriod = resolveSymbolMaPeriod(market, options.symbolMaPeriod);
       if (candles.length >= maPeriod) {
         const recentN = candles.slice(-maPeriod);
         const ma = recentN.reduce((s, c) => s.plus(c.close), new Big(0)).div(maPeriod);
@@ -226,6 +263,50 @@ export async function runPortfolioSignal(options: PortfolioSignalOptions): Promi
 }
 
 // ── 헬퍼: SPY MA200 필터 ────────────────────────────────────────
+
+function resolveSymbolMaPeriod(
+  market: 'CRYPTO' | 'KRX' | 'US',
+  defaultPeriod: number,
+): number {
+  if (market === 'CRYPTO') {
+    return CRYPTO_SYMBOL_MA_PERIOD;
+  }
+  return defaultPeriod;
+}
+
+function evaluateCandleFreshness(
+  latestCandleAt: string,
+  source: 'upbit' | 'kis' | 'yf',
+): {
+  fresh: boolean;
+  ageHours: number | null;
+  maxAgeHours: number;
+} {
+  const maxAgeHours = CANDLE_FRESHNESS_HOURS_BY_SOURCE[source];
+  const parsed = DateTime.fromISO(latestCandleAt, { setZone: true });
+  if (!parsed.isValid) {
+    return {
+      fresh: false,
+      ageHours: null,
+      maxAgeHours,
+    };
+  }
+
+  const ageHours = DateTime.utc().diff(parsed.toUTC(), 'hours').hours;
+  if (!Number.isFinite(ageHours)) {
+    return {
+      fresh: false,
+      ageHours: null,
+      maxAgeHours,
+    };
+  }
+
+  return {
+    fresh: ageHours <= maxAgeHours,
+    ageHours: Math.max(0, ageHours),
+    maxAgeHours,
+  };
+}
 
 async function checkSPYFilter(
   startDate: string,
@@ -390,7 +471,7 @@ function printSummary(results: SymbolSignalResult[], dryRun: boolean): void {
   }
 
   if (blocked.length > 0) {
-    console.log('🔒 차단 (레짐/MA 필터):');
+    console.log('🔒 차단 (레짐/MA/데이터 신선도):');
     for (const r of blocked) {
       console.log(`  ${r.symbol.padEnd(10)} ${r.blockedReason}`);
     }

@@ -19,6 +19,7 @@ vi.mock('@workspace/shared-utils', () => ({
     error: vi.fn(),
     debug: vi.fn(),
   }),
+  nowIso: () => '2026-02-22T00:00:00.000Z',
 }));
 
 import { insertTradingSignal } from '@workspace/db-client';

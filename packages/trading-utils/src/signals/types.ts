@@ -67,8 +67,49 @@ export interface TechnicalSnapshot {
   atr: Big | null;
   /** 현재가 */
   currentPrice: Big;
+  /** 최신 캔들 시각 (UTC ISO) */
+  latestCandleAt?: string | null;
+  /** 최신 캔들 나이 (분) */
+  candleAgeMinutes?: number | null;
   /** 계산 시각 */
   calculatedAt: string;
+}
+
+/**
+ * 신호 생성 실패 타입 (DB signal_generation_failures.failure_type과 정렬)
+ */
+export type SignalGenerationFailureType =
+  | 'insufficient_technical_data'
+  | 'validation_failed'
+  | 'atr_missing'
+  | 'error';
+
+/**
+ * 신호 생성/검증 실패 코드
+ */
+export type SignalFailureCode =
+  | 'AI_DECISION_SKIP'
+  | 'AI_CONFIDENCE_BELOW_MIN'
+  | 'PRICE_INVALID'
+  | 'DIRECTION_PRICE_RELATION_INVALID'
+  | 'STOP_TOO_TIGHT'
+  | 'STOP_TOO_WIDE'
+  | 'RR_BELOW_MIN'
+  | 'CONFIDENCE_BELOW_MIN'
+  | 'CONFIDENCE_ABOVE_MAX'
+  | 'INDICATOR_INSUFFICIENT'
+  | 'ATR_MISSING'
+  | 'CANDLE_STALE'
+  | 'VALIDATION_FAILED'
+  | 'SIGNAL_GENERATION_ERROR';
+
+/**
+ * 검증 실패 상세 정보
+ */
+export interface SignalValidationFailureDetail {
+  code: SignalFailureCode;
+  message: string;
+  meta?: Record<string, unknown>;
 }
 
 /**
@@ -95,6 +136,10 @@ export interface SignalValidation {
   riskRewardRatio: Big | null;
   /** 손절 퍼센트 */
   stopLossPct: Big | null;
+  /** 위반 코드 목록 */
+  failureCodes: SignalFailureCode[];
+  /** 위반 상세 목록 */
+  failureDetails: SignalValidationFailureDetail[];
 }
 
 /**
@@ -149,6 +194,24 @@ export interface SignalGenerationParams {
   priceAtAnalysis: string;
   /** AI 분석 근거 */
   aiReasoning?: string;
+}
+
+/**
+ * 신호 생성 실패 정보
+ */
+export interface SignalGenerationFailure {
+  failureType: SignalGenerationFailureType;
+  failureCode: SignalFailureCode;
+  failureReason: string;
+  failureMeta?: Record<string, unknown>;
+}
+
+/**
+ * 신호 생성 결과(성공/실패 상세)
+ */
+export interface SignalGenerationOutcome {
+  signal: GeneratedSignal | null;
+  failure: SignalGenerationFailure | null;
 }
 
 /**
