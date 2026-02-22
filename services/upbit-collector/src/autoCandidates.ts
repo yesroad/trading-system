@@ -6,7 +6,6 @@
  */
 
 import type { UpbitTicker } from './types/upbit.js';
-import Big from 'big.js';
 
 export type AutoCandidate = {
   market: string; // 'KRW-BTC'
@@ -20,15 +19,13 @@ export type AutoCandidate = {
  * @param allTickers 전체 KRW 마켓 티커
  * @param excludeSymbols 제외할 심볼 목록 (보유 코인 + DB 등록 코인)
  * @param limit 최종 반환 개수
- * @param krwBalance KRW 잔액 (매수 가능 여부 체크용)
  */
 export function selectAutoCandidates(params: {
   allTickers: UpbitTicker[];
   excludeSymbols: Set<string>;
   limit: number;
-  krwBalance: number;
 }): AutoCandidate[] {
-  const { allTickers, excludeSymbols, limit, krwBalance } = params;
+  const { allTickers, excludeSymbols, limit } = params;
 
   // KRW 마켓만 필터링 & 거래대금/가격 유효한 것만
   const candidates: AutoCandidate[] = [];
@@ -40,9 +37,6 @@ export function selectAutoCandidates(params: {
 
     const symbol = t.market.replace('KRW-', ''); // 'KRW-BTC' -> 'BTC'
     if (excludeSymbols.has(symbol)) continue; // 이미 선정된 코인 제외
-
-    // ✅ 매수 가능 여부 체크: 현재가 기준 1개라도 매수 가능한지
-    if (new Big(t.trade_price).gt(krwBalance)) continue;
 
     candidates.push({
       market: t.market,

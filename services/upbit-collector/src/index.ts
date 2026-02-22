@@ -6,7 +6,6 @@ import {
   loadCryptoPositions,
   upsertAccountCash,
 } from '@workspace/db-client';
-import Big from 'big.js';
 import { DateTime } from 'luxon';
 import { fetchAllMarkets, fetchTickers, fetchMinuteCandles, fetchKRWBalance } from './api.js';
 import { upsertUpbitCandles } from './db/db.js';
@@ -71,7 +70,7 @@ async function mainLoop(): Promise<void> {
         lastScanAt = now;
       }
 
-      // 2) 우선순위 기반 타겟 선정 (매수 가능한 코인만)
+      // 2) 우선순위 기반 타겟 선정 (데이터 수집용, 잔고 무관)
       if (needRescan || topMarkets.length === 0) {
         // 2-1) KRW 잔액 조회
         let krwBalance = 0;
@@ -101,8 +100,6 @@ async function mainLoop(): Promise<void> {
 
         // 2-4) 전체 티커 조회
         const tickers: UpbitTicker[] = await fetchTickers(cachedAllKrwMarkets);
-        const krwBalanceBig = new Big(krwBalance);
-
         // 티커를 Map으로 변환 (심볼별 현재가 조회용)
         const tickerMap = new Map<string, UpbitTicker>();
         for (const t of tickers) {
@@ -114,21 +111,18 @@ async function mainLoop(): Promise<void> {
         const selectedSymbols = new Set<string>();
         const selectedMarkets: string[] = [];
 
-        // 우선순위 1: 보유 코인 (매수 가능 여부 체크)
+        // 우선순위 1: 보유 코인
         for (const symbol of positionSymbols) {
           if (selectedSymbols.size >= topN) break;
 
           const ticker = tickerMap.get(symbol);
           if (!ticker) continue;
 
-          // 매수 가능 여부 체크
-          if (ticker.trade_price === null || new Big(ticker.trade_price).gt(krwBalanceBig)) continue;
-
           selectedSymbols.add(symbol);
           selectedMarkets.push(`KRW-${symbol}`);
         }
 
-        // 우선순위 2: DB 등록 코인 (보유 코인 제외, 매수 가능 여부 체크)
+        // 우선순위 2: DB 등록 코인 (보유 코인 제외)
         for (const symbol of universeSymbols) {
           if (selectedSymbols.size >= topN) break;
           if (selectedSymbols.has(symbol)) continue; // 이미 선정됨
@@ -136,21 +130,17 @@ async function mainLoop(): Promise<void> {
           const ticker = tickerMap.get(symbol);
           if (!ticker) continue;
 
-          // 매수 가능 여부 체크
-          if (ticker.trade_price === null || new Big(ticker.trade_price).gt(krwBalanceBig)) continue;
-
           selectedSymbols.add(symbol);
           selectedMarkets.push(`KRW-${symbol}`);
         }
 
-        // 우선순위 3: 자동 후보 (거래대금 상위, 이미 선정된 코인 제외, 매수 가능 여부 체크)
+        // 우선순위 3: 자동 후보 (거래대금 상위, 이미 선정된 코인 제외)
         const remainingSlots = Math.max(0, topN - selectedSymbols.size);
         if (remainingSlots > 0) {
           const autoCandidates = selectAutoCandidates({
             allTickers: tickers,
             excludeSymbols: selectedSymbols,
             limit: remainingSlots,
-            krwBalance,
           });
 
           for (const c of autoCandidates) {
