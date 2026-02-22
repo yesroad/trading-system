@@ -4663,6 +4663,7 @@ __metadata:
     "@supabase/supabase-js": "npm:^2.90.1"
     "@workspace/eslint-config": "npm:*"
     "@workspace/shared-utils": "npm:*"
+    big.js: "npm:^7.0.1"
     eslint: "npm:^9.39.2"
     typescript: "npm:^5.9.2"
   languageName: unknown
