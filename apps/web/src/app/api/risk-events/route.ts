@@ -3,7 +3,12 @@ import { DateTime } from 'luxon';
 import { getRecentRiskEvents } from '@workspace/db-client';
 import { nowIso } from '@workspace/shared-utils';
 import { requireApiUser } from '@/lib/auth/require-api-user';
-import type { RiskEventsResponse } from '@/types/api/risk-events';
+import type {
+  IncidentDTO,
+  IncidentSeverity,
+  IncidentType,
+  RiskEventsResponse,
+} from '@/types/api/risk-events';
 
 export const runtime = 'nodejs';
 
@@ -62,6 +67,71 @@ function inferEventMarket(event: RiskEventRow): ApiMarketCode | null {
   return inferMarketFromSymbol(event.symbol);
 }
 
+function detectIncidentType(event: RiskEventRow): IncidentType {
+  const details = asRecord(event.violation_details);
+  const text = [
+    event.event_type,
+    event.violation_type ?? '',
+    details ? JSON.stringify(details) : '',
+  ]
+    .join(' ')
+    .toUpperCase();
+
+  if (text.includes('CIRCUIT') || text.includes('BREAKER')) return 'CIRCUIT_BREAKER';
+  if (text.includes('DB_SYNC') || text.includes('SCHEMA') || text.includes('RECONCILE')) {
+    return 'DB_SYNC';
+  }
+  if (text.includes('CONNECT') || text.includes('WORKER') || text.includes('BROKER_DOWN')) {
+    return 'BROKER_CONNECTIVITY';
+  }
+  if (text.includes('ORDER') || text.includes('FILLED') || text.includes('EXECUTION')) {
+    return 'BROKER_ORDER_FAILURES';
+  }
+  if (text.includes('STALE') || text.includes('FRESHNESS') || text.includes('DELAY')) {
+    return 'DATA_FRESHNESS';
+  }
+  return 'RISK_RULE';
+}
+
+function toIncidentSeverity(raw: RiskEventRow['severity']): IncidentSeverity {
+  if (raw === 'critical') return 'CRITICAL';
+  if (raw === 'high' || raw === 'medium') return 'WARN';
+  return 'INFO';
+}
+
+function chooseSeverity(a: IncidentSeverity, b: IncidentSeverity): IncidentSeverity {
+  const rank: Record<IncidentSeverity, number> = {
+    INFO: 1,
+    WARN: 2,
+    CRITICAL: 3,
+  };
+  return rank[a] >= rank[b] ? a : b;
+}
+
+function playbookPath(type: IncidentType): string | null {
+  const map: Record<IncidentType, string> = {
+    CIRCUIT_BREAKER: '/playbooks/circuit-breaker',
+    DB_SYNC: '/playbooks/db-sync-reconcile',
+    BROKER_CONNECTIVITY: '/playbooks/broker-connectivity',
+    BROKER_ORDER_FAILURES: '/playbooks/order-failure',
+    DATA_FRESHNESS: '/playbooks/data-freshness',
+    RISK_RULE: '/playbooks/risk-rule',
+  };
+  return map[type];
+}
+
+function incidentTitle(type: IncidentType): string {
+  const map: Record<IncidentType, string> = {
+    CIRCUIT_BREAKER: 'Circuit Breaker Triggered',
+    DB_SYNC: 'DB Sync Degraded',
+    BROKER_CONNECTIVITY: 'Broker Connectivity Issue',
+    BROKER_ORDER_FAILURES: 'Broker Order Failures',
+    DATA_FRESHNESS: 'Data Freshness Degraded',
+    RISK_RULE: 'Risk Rule Violations',
+  };
+  return map[type];
+}
+
 export async function GET(req: Request) {
   try {
     const auth = await requireApiUser();
@@ -72,12 +142,10 @@ export async function GET(req: Request) {
     const hoursParam = url.searchParams.get('hours');
     const marketParam = url.searchParams.get('market');
 
-    // 파라미터 파싱
     const severity = severityParam as 'low' | 'medium' | 'high' | 'critical' | null;
     const hours = hoursParam ? parseInt(hoursParam, 10) : 24;
     const market = normalizeMarket(marketParam);
 
-    // Validate severity
     if (severity && !['low', 'medium', 'high', 'critical'].includes(severity)) {
       return NextResponse.json(
         { error: { message: 'Invalid severity parameter' } },
@@ -85,7 +153,6 @@ export async function GET(req: Request) {
       );
     }
 
-    // Validate hours
     if (isNaN(hours) || hours < 1 || hours > 168) {
       return NextResponse.json(
         { error: { message: 'Invalid hours parameter (must be 1-168)' } },
@@ -100,13 +167,11 @@ export async function GET(req: Request) {
       );
     }
 
-    // DB 조회 (병렬 실행)
     const events = (await getRecentRiskEvents({
       severity: severity ?? undefined,
-      limit: 200,
+      limit: 400,
     })) as RiskEventRow[];
 
-    // 시간 범위 필터링
     const cutoffMs = DateTime.utc().minus({ hours }).toMillis();
     const filtered = events.filter((event) => {
       const inferredMarket = inferEventMarket(event);
@@ -114,8 +179,7 @@ export async function GET(req: Request) {
 
       const createdAt = DateTime.fromISO(event.created_at, { setZone: true });
       if (!createdAt.isValid) return false;
-      const createdMs = createdAt.toUTC().toMillis();
-      return createdMs >= cutoffMs;
+      return createdAt.toUTC().toMillis() >= cutoffMs;
     });
 
     const mapped = filtered.map((event) => {
@@ -132,13 +196,66 @@ export async function GET(req: Request) {
       };
     });
 
-    const criticalCount = mapped.filter((event) => event.severity === 'critical').length;
+    const incidentMap = new Map<string, IncidentDTO>();
+    mapped.forEach((event) => {
+      const type = detectIncidentType({
+        ...event,
+        violation_details: event.violation_details,
+      });
+      const marketCode = event.market ?? 'ALL';
+      const key = `${type}|${marketCode}`;
+      const severityMapped = toIncidentSeverity(event.severity);
 
-    // High 이벤트 개수 집계
+      const prev = incidentMap.get(key);
+      if (!prev) {
+        incidentMap.set(key, {
+          id: key,
+          type,
+          severity: severityMapped,
+          title: incidentTitle(type),
+          summary: event.violation_type ?? event.event_type,
+          market: marketCode,
+          count: 1,
+          error_count: event.severity === 'critical' || event.severity === 'high' ? 1 : 0,
+          last_triggered_at: event.created_at,
+          playbook_path: playbookPath(type),
+        });
+        return;
+      }
+
+      prev.count += 1;
+      if (event.severity === 'critical' || event.severity === 'high') {
+        prev.error_count += 1;
+      }
+      prev.severity = chooseSeverity(prev.severity, severityMapped);
+      const prevMs = DateTime.fromISO(prev.last_triggered_at, { setZone: true }).toMillis();
+      const currentMs = DateTime.fromISO(event.created_at, { setZone: true }).toMillis();
+      if (currentMs > prevMs) {
+        prev.last_triggered_at = event.created_at;
+      }
+      incidentMap.set(key, prev);
+    });
+
+    const incidents = Array.from(incidentMap.values()).sort((a, b) => {
+      const rank: Record<IncidentSeverity, number> = {
+        CRITICAL: 3,
+        WARN: 2,
+        INFO: 1,
+      };
+      if (rank[a.severity] !== rank[b.severity]) {
+        return rank[b.severity] - rank[a.severity];
+      }
+      const aMs = DateTime.fromISO(a.last_triggered_at, { setZone: true }).toMillis();
+      const bMs = DateTime.fromISO(b.last_triggered_at, { setZone: true }).toMillis();
+      return bMs - aMs;
+    });
+
+    const criticalCount = mapped.filter((event) => event.severity === 'critical').length;
     const highCount = mapped.filter((event) => event.severity === 'high').length;
 
     const response: RiskEventsResponse = {
       events: mapped,
+      incidents,
       meta: {
         total: mapped.length,
         criticalCount,

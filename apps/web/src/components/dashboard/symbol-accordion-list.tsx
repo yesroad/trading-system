@@ -66,41 +66,67 @@ export function SymbolAccordionList({
         onValueChange={(value) => onOpenChange(value || null)}
         className="space-y-2"
       >
-        {paged.map((item) => (
-          <AccordionItem key={item.id} value={item.id}>
-            <AccordionTrigger className="touch-manipulation">
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2">
-                  <span className="text-sm font-semibold text-slate-900">{item.symbol}</span>
-                  <Badge variant="secondary" className={brokerTone(item.broker)}>
-                    {item.broker}
-                  </Badge>
-                  <Badge variant="secondary" className={pnlTone(item.pnl)}>
-                    {toPercentString(item.pnlRatePct)}
-                  </Badge>
-                </div>
-                <p className="truncate pt-1 text-xs font-normal text-slate-600">
-                  수량 {item.qty} | 평가액 {formatCurrency(item.marketValue)}
-                </p>
-              </div>
-            </AccordionTrigger>
-            <AccordionContent className="text-xs text-slate-700">
-              <p className="font-semibold text-slate-900">
-                실현 {formatCurrency(item.realizedPnl)} | 미실현{' '}
-                {formatCurrency(item.unrealizedPnl)}
-              </p>
-              <p className="pt-1 text-slate-500">
-                포지션 시각: {formatLocalDateTime(item.updatedAtUtc)}
-              </p>
-              <div className="mt-2 grid gap-1 rounded-lg bg-slate-50 p-2 text-slate-700">
-                <p>평단가: {formatCurrency(item.avgPrice)}</p>
-                <p>현재가: {formatCurrency(item.currentPrice)}</p>
-                <p>원금: {formatCurrency(item.invested)}</p>
-                <p>현재가 시각: {formatLocalDateTime(item.priceUpdatedAtUtc)}</p>
-              </div>
-            </AccordionContent>
-          </AccordionItem>
-        ))}
+        {paged.map((item) =>
+          (() => {
+            const isPriceUnavailable = item.priceAvailable === false;
+            const isCostBasisUnknown = item.costBasisKnown === false;
+            const marketValueText =
+              item.marketValue !== null
+                ? formatCurrency(item.marketValue)
+                : isPriceUnavailable
+                  ? '거래지원종료(시세없음)'
+                  : 'N/A';
+            const avgPriceText = isCostBasisUnknown ? '평단 미확인' : formatCurrency(item.avgPrice);
+            const currentPriceText = isPriceUnavailable
+              ? '거래지원종료(시세없음)'
+              : formatCurrency(item.currentPrice);
+            const unrealizedText =
+              item.unrealizedPnl !== null
+                ? formatCurrency(item.unrealizedPnl)
+                : isPriceUnavailable || isCostBasisUnknown
+                  ? (item.note ?? 'N/A')
+                  : 'N/A';
+            const investedText = isCostBasisUnknown ? '원금 미확인' : formatCurrency(item.invested);
+            const priceUpdatedText = isPriceUnavailable
+              ? '시세 없음'
+              : formatLocalDateTime(item.priceUpdatedAtUtc);
+
+            return (
+              <AccordionItem key={item.id} value={item.id}>
+                <AccordionTrigger className="touch-manipulation">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="text-sm font-semibold text-slate-900">{item.symbol}</span>
+                      <Badge variant="secondary" className={brokerTone(item.broker)}>
+                        {item.broker}
+                      </Badge>
+                      <Badge variant="secondary" className={pnlTone(item.pnl)}>
+                        {toPercentString(item.pnlRatePct)}
+                      </Badge>
+                    </div>
+                    <p className="truncate pt-1 text-xs font-normal text-slate-600">
+                      수량 {item.qty} | 평가액 {marketValueText}
+                    </p>
+                  </div>
+                </AccordionTrigger>
+                <AccordionContent className="text-xs text-slate-700">
+                  <p className="font-semibold text-slate-900">
+                    실현 {formatCurrency(item.realizedPnl)} | 미실현 {unrealizedText}
+                  </p>
+                  <p className="pt-1 text-slate-500">
+                    포지션 시각: {formatLocalDateTime(item.updatedAtUtc)}
+                  </p>
+                  <div className="mt-2 grid gap-1 rounded-lg bg-slate-50 p-2 text-slate-700">
+                    <p>평단가: {avgPriceText}</p>
+                    <p>현재가: {currentPriceText}</p>
+                    <p>원금: {investedText}</p>
+                    <p>현재가 시각: {priceUpdatedText}</p>
+                  </div>
+                </AccordionContent>
+              </AccordionItem>
+            );
+          })(),
+        )}
       </Accordion>
 
       <Card>

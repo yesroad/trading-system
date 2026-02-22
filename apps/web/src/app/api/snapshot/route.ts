@@ -6,11 +6,16 @@ import { normalizeUtcIso, toIsoString, type Nullable } from '@workspace/shared-u
 import { envBooleanServer, envServer } from '@/lib/env.server';
 import { requireApiUser } from '@/lib/auth/require-api-user';
 import type {
+  BrokerConnectivity,
+  DataFreshnessStatus,
   MarketHealth,
   MarketCode,
   MarketPortfolioSummary,
   OpsSnapshot,
   PerformanceMetrics,
+  SkipReasonCode,
+  SystemStatus,
+  TradingMode,
   SnapshotPerformance,
   SnapshotPosition,
 } from '@/types/api/snapshot';
@@ -77,6 +82,38 @@ type DbAccountCashRow = {
   market: string | null;
   cash_available: number | string | null;
   as_of: string | null;
+  created_at: string | null;
+};
+
+type DbRiskEventRow = {
+  event_type: string | null;
+  violation_type: string | null;
+  severity: string | null;
+  created_at: string | null;
+  violation_details: unknown;
+};
+
+type DbSystemGuardRow = {
+  id: number | null;
+  trading_enabled: boolean | null;
+  reason: string | null;
+  cooldown_until: string | null;
+  circuit_breaker_cooldown_until: string | null;
+  updated_at: string | null;
+};
+
+type DbTimestampRow = {
+  created_at: string | null;
+};
+
+type DbRuntimeMetricRow = {
+  memory_mb: number | string | null;
+  measured_at: string | null;
+};
+
+type DbNotificationEventRow = {
+  event_type: string | null;
+  message: string | null;
   created_at: string | null;
 };
 
@@ -214,6 +251,54 @@ function parseExecutionSide(raw: string | null | undefined): 'BUY' | 'SELL' | nu
   if (side === 'BUY' || side === 'B') return 'BUY';
   if (side === 'SELL' || side === 'S') return 'SELL';
   return null;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  return value as Record<string, unknown>;
+}
+
+function includesKeyword(raw: string, keywords: string[]): boolean {
+  return keywords.some((keyword) => raw.includes(keyword));
+}
+
+function inferTradingMode(
+  workerRows: DbWorkerStatusRow[],
+  executionRows: DbTradeExecutionRow[],
+): TradingMode {
+  const tradeExecutor = workerRows.find((row) =>
+    String(row.service ?? '')
+      .trim()
+      .toLowerCase()
+      .includes('trade-executor'),
+  );
+
+  const executorState = normalizeSymbol(tradeExecutor?.state);
+  const executorRunMode = normalizeSymbol(tradeExecutor?.run_mode);
+
+  if (['STOP', 'STOPPED', 'DISABLED', 'OFFLINE', 'PAUSED'].includes(executorState)) {
+    return 'PAUSED';
+  }
+  if (executorRunMode.includes('DRY') || executorRunMode.includes('PAPER')) {
+    return 'DRY_RUN';
+  }
+
+  const hasRecentDryRunTrade = executionRows.some((row) => {
+    const metadata = asRecord(row.metadata);
+    if (!metadata) return false;
+    if (metadata.dryRun !== true) return false;
+    if (!row.created_at) return false;
+
+    const created = DateTime.fromISO(normalizeUtcIso(row.created_at), { zone: 'utc' });
+    if (!created.isValid) return false;
+    return DateTime.utc().diff(created, 'hours').hours <= 24;
+  });
+
+  if (hasRecentDryRunTrade) return 'DRY_RUN';
+
+  if (isHealthyWorkerState(executorState)) return 'LIVE';
+
+  return 'PAUSED';
 }
 
 function emptyPerformance(): SnapshotPerformance {
@@ -547,6 +632,180 @@ async function fetchWorkerRows(
   }));
 }
 
+async function fetchRecentRiskRows(
+  client: ReturnType<typeof createClient>,
+): Promise<DbRiskEventRow[]> {
+  const res = await client
+    .from('risk_events')
+    .select('event_type,violation_type,severity,created_at,violation_details')
+    .order('created_at', { ascending: false })
+    .limit(300);
+
+  if (res.error) {
+    const code = (res.error as { code?: string }).code;
+    if (code === '42P01' || code === '42703') {
+      return [];
+    }
+    return [];
+  }
+
+  return (res.data ?? []) as DbRiskEventRow[];
+}
+
+async function fetchSystemGuardRow(
+  client: ReturnType<typeof createClient>,
+): Promise<DbSystemGuardRow | null> {
+  const primary = await client
+    .from('system_guard')
+    .select('id,trading_enabled,reason,cooldown_until,circuit_breaker_cooldown_until,updated_at')
+    .eq('id', 1)
+    .maybeSingle();
+
+  if (!primary.error) {
+    return (primary.data ?? null) as DbSystemGuardRow | null;
+  }
+
+  const primaryCode = (primary.error as { code?: string }).code;
+  if (primaryCode === '42P01') return null;
+
+  if (primaryCode === '42703') {
+    const fallback = await client
+      .from('system_guard')
+      .select('id,trading_enabled,reason,updated_at')
+      .eq('id', 1)
+      .maybeSingle();
+    if (fallback.error) return null;
+    return {
+      ...(fallback.data as {
+        id: number | null;
+        trading_enabled: boolean | null;
+        reason: string | null;
+        updated_at: string | null;
+      } | null),
+      cooldown_until: null,
+      circuit_breaker_cooldown_until: null,
+    } as DbSystemGuardRow;
+  }
+
+  return null;
+}
+
+async function fetchLatestSignalCreatedAt(
+  client: ReturnType<typeof createClient>,
+): Promise<string | null> {
+  const res = await client
+    .from('trading_signals')
+    .select('created_at')
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (res.error) {
+    const code = (res.error as { code?: string }).code;
+    if (code === '42P01' || code === '42703') return null;
+    return null;
+  }
+
+  return ((res.data as DbTimestampRow | null)?.created_at ?? null) as string | null;
+}
+
+async function fetchLatestRuntimeMetric(
+  client: ReturnType<typeof createClient>,
+): Promise<DbRuntimeMetricRow | null> {
+  const res = await client
+    .from('service_runtime_metrics')
+    .select('memory_mb,measured_at')
+    .eq('service', 'trade-executor')
+    .order('measured_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (res.error) {
+    const code = (res.error as { code?: string }).code;
+    if (code === '42P01' || code === '42703') return null;
+    return null;
+  }
+
+  return (res.data ?? null) as DbRuntimeMetricRow | null;
+}
+
+function emptySkipReasonSummary(): Record<SkipReasonCode, number> {
+  return {
+    CONFIDENCE_FILTERED: 0,
+    RISK_VALIDATION_FAILED: 0,
+    SYSTEM_GUARD: 0,
+    COOLDOWN_ACTIVE: 0,
+  };
+}
+
+function normalizeSkipReason(raw: string | null | undefined): SkipReasonCode | null {
+  const reason = normalizeSymbol(raw);
+  if (!reason) return null;
+  if (reason.includes('CONFIDENCE_FILTERED') || reason === 'CONFIDENCE') {
+    return 'CONFIDENCE_FILTERED';
+  }
+  if (
+    reason.includes('RISK_VALIDATION_FAILED') ||
+    reason.includes('RISK_LIMIT') ||
+    reason.includes('EXPOSURE')
+  ) {
+    return 'RISK_VALIDATION_FAILED';
+  }
+  if (reason.includes('COOLDOWN')) {
+    return 'COOLDOWN_ACTIVE';
+  }
+  if (reason.includes('SYSTEM_GUARD') || reason.includes('GUARD_BLOCKED')) {
+    return 'SYSTEM_GUARD';
+  }
+  return null;
+}
+
+async function fetchSkipReasonSummary(
+  client: ReturnType<typeof createClient>,
+): Promise<Record<SkipReasonCode, number>> {
+  const out = emptySkipReasonSummary();
+  const cutoffIso = DateTime.utc().minus({ hours: 24 }).toISO();
+  if (!cutoffIso) return out;
+
+  const dropRes = await client
+    .from('trade_signal_drop_events')
+    .select('reason')
+    .gte('created_at', cutoffIso)
+    .limit(5000);
+
+  let hasDropEventRows = false;
+  if (!dropRes.error) {
+    ((dropRes.data ?? []) as Array<{ reason: string | null }>).forEach((row) => {
+      hasDropEventRows = true;
+      const reason = normalizeSkipReason(row.reason);
+      if (!reason) return;
+      out[reason] += 1;
+    });
+  }
+
+  if (!hasDropEventRows) {
+    const notificationRes = await client
+      .from('notification_events')
+      .select('event_type,message,created_at')
+      .eq('event_type', 'GUARD_BLOCKED')
+      .gte('created_at', cutoffIso)
+      .limit(500);
+
+    if (!notificationRes.error) {
+      ((notificationRes.data ?? []) as DbNotificationEventRow[]).forEach((row) => {
+        const payload = `${row.event_type ?? ''} ${row.message ?? ''}`.toUpperCase();
+        if (payload.includes('COOLDOWN')) {
+          out.COOLDOWN_ACTIVE += 1;
+        } else {
+          out.SYSTEM_GUARD += 1;
+        }
+      });
+    }
+  }
+
+  return out;
+}
+
 function buildMarketHealth(rows: DbWorkerStatusRow[]): Record<MarketCode, MarketHealth> {
   const now = DateTime.utc();
   const out = {} as Record<MarketCode, MarketHealth>;
@@ -632,6 +891,242 @@ function buildMarketHealth(rows: DbWorkerStatusRow[]): Record<MarketCode, Market
   return out;
 }
 
+function freshnessStatusByDelay(market: MarketCode, delayMs: number | null): DataFreshnessStatus {
+  if (delayMs === null) return 'UNKNOWN';
+
+  const thresholdMs = market === 'CRYPTO' ? 3 * 60 * 1000 : 20 * 60 * 1000;
+  return delayMs <= thresholdMs ? 'FRESH' : 'STALE';
+}
+
+function resolveBrokerStatus(health: MarketHealth): BrokerConnectivity['status'] {
+  if (health.healthy) return 'UP';
+  if (health.displayStatus === 'STOP') return 'DOWN';
+  return 'DEGRADED';
+}
+
+function resolveCooldownUntilUtc(row: DbSystemGuardRow | null): string | null {
+  if (!row) return null;
+  const generic = typeof row.cooldown_until === 'string' ? row.cooldown_until : null;
+  const breaker =
+    typeof row.circuit_breaker_cooldown_until === 'string'
+      ? row.circuit_breaker_cooldown_until
+      : null;
+  return generic ?? breaker;
+}
+
+function toNullableNumber(value: number | string | null | undefined): number | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function latestIso(values: Array<string | null | undefined>): string | null {
+  let latest: string | null = null;
+  let latestMs = -1;
+
+  values.forEach((value) => {
+    const ms = toUtcMillis(value ?? null);
+    if (ms === null) return;
+    if (ms <= latestMs) return;
+    latestMs = ms;
+    latest = value ?? null;
+  });
+
+  return latest;
+}
+
+function latestOrderExecutedAt(rows: DbTradeExecutionRow[]): string | null {
+  return latestIso(rows.map((row) => row.executed_at ?? row.created_at));
+}
+
+function snapshotFreshnessLevel(ageSec: number | null): SystemStatus['snapshotFreshness']['level'] {
+  if (ageSec === null) return 'UNKNOWN';
+  if (ageSec <= 60) return 'NORMAL';
+  if (ageSec <= 180) return 'DELAYED';
+  return 'WARNING';
+}
+
+function countRecentErrors(riskRows: DbRiskEventRow[], now: DateTime): number {
+  const cutoff = now.minus({ hours: 24 }).toMillis();
+  return riskRows.filter((row) => {
+    const severity = normalizeSymbol(row.severity);
+    if (severity !== 'HIGH' && severity !== 'CRITICAL') return false;
+    const ms = toUtcMillis(row.created_at);
+    if (ms === null) return false;
+    return ms >= cutoff;
+  }).length;
+}
+
+function buildSystemStatus(params: {
+  marketHealth: Record<MarketCode, MarketHealth>;
+  workerRows: DbWorkerStatusRow[];
+  executionRows: DbTradeExecutionRow[];
+  positionsCount: number;
+  riskRows: DbRiskEventRow[];
+  systemGuardRow: DbSystemGuardRow | null;
+  lastSignalGeneratedAtUtc: string | null;
+  runtimeMetric: DbRuntimeMetricRow | null;
+  skipReasonSummary: Record<SkipReasonCode, number>;
+}): SystemStatus {
+  const now = DateTime.utc();
+  const tradingMode = inferTradingMode(params.workerRows, params.executionRows);
+
+  const latestCircuitEvent = params.riskRows.find((row) => {
+    const payload = [
+      normalizeSymbol(row.event_type),
+      normalizeSymbol(row.violation_type),
+      normalizeSymbol(JSON.stringify(asRecord(row.violation_details) ?? {})),
+    ].join(' ');
+    return includesKeyword(payload, ['CIRCUIT', 'BREAKER']);
+  });
+
+  const circuitSeverity = normalizeSymbol(latestCircuitEvent?.severity);
+  let circuitState: SystemStatus['circuitBreaker']['state'] = latestCircuitEvent
+    ? circuitSeverity === 'CRITICAL' || circuitSeverity === 'HIGH'
+      ? 'TRIGGERED'
+      : 'ON'
+    : 'OFF';
+
+  const latestDbSyncEvent = params.riskRows.find((row) => {
+    const payload = [
+      normalizeSymbol(row.event_type),
+      normalizeSymbol(row.violation_type),
+      normalizeSymbol(JSON.stringify(asRecord(row.violation_details) ?? {})),
+    ].join(' ');
+    return includesKeyword(payload, ['DB_SYNC', 'SCHEMA', 'RECONCILE']);
+  });
+
+  const hasRecentFilledOrder = params.executionRows.some((row) => {
+    if (!isFilledExecution(row)) return false;
+    const created = row.created_at ?? row.executed_at;
+    if (!created) return false;
+    const createdAt = DateTime.fromISO(normalizeUtcIso(created), { zone: 'utc' });
+    if (!createdAt.isValid) return false;
+    return now.diff(createdAt, 'hours').hours <= 24;
+  });
+
+  const dbSyncDegraded =
+    !!latestDbSyncEvent || (hasRecentFilledOrder && params.positionsCount === 0);
+
+  const brokers: BrokerConnectivity[] = [
+    {
+      broker: 'UPBIT',
+      status: resolveBrokerStatus(params.marketHealth.CRYPTO),
+      lastSuccessAtUtc: params.marketHealth.CRYPTO.lastEventAtUtc,
+      message: params.marketHealth.CRYPTO.reason,
+    },
+    {
+      broker: 'KIS',
+      status: resolveBrokerStatus(params.marketHealth.KR),
+      lastSuccessAtUtc: params.marketHealth.KR.lastEventAtUtc,
+      message: params.marketHealth.KR.reason,
+    },
+    {
+      broker: 'YF',
+      status: resolveBrokerStatus(params.marketHealth.US),
+      lastSuccessAtUtc: params.marketHealth.US.lastEventAtUtc,
+      message: params.marketHealth.US.reason,
+    },
+  ];
+
+  const dataFreshness = MARKET_CODES.map((market) => {
+    const lastUpdatedAtUtc = params.marketHealth[market].lastEventAtUtc;
+    const lastMs = toUtcMillis(lastUpdatedAtUtc);
+    const delayMs = lastMs === null ? null : Math.max(0, now.toMillis() - lastMs);
+    return {
+      market,
+      status: freshnessStatusByDelay(market, delayMs),
+      lastUpdatedAtUtc,
+      delayMs,
+    };
+  });
+
+  const cooldownUntilUtc = resolveCooldownUntilUtc(params.systemGuardRow);
+  const cooldownUntilMs = toUtcMillis(cooldownUntilUtc);
+  const cooldownRemainingSec =
+    cooldownUntilMs && cooldownUntilMs > now.toMillis()
+      ? Math.floor((cooldownUntilMs - now.toMillis()) / 1000)
+      : 0;
+
+  if (circuitState === 'OFF' && cooldownRemainingSec > 0) {
+    circuitState = 'ON';
+  }
+
+  const lastDataCollectedAtUtc = latestIso(
+    MARKET_CODES.map((market) => params.marketHealth[market].lastEventAtUtc),
+  );
+  const lastOrderExecutedAtUtc = latestOrderExecutedAt(params.executionRows);
+  const freshnessAnchorUtc = latestIso([
+    lastDataCollectedAtUtc,
+    params.lastSignalGeneratedAtUtc,
+    lastOrderExecutedAtUtc,
+  ]);
+  const freshnessAnchorMs = toUtcMillis(freshnessAnchorUtc);
+  const snapshotAgeSec =
+    freshnessAnchorMs === null
+      ? null
+      : Math.max(0, Math.floor((now.toMillis() - freshnessAnchorMs) / 1000));
+
+  const guardByToggle = params.systemGuardRow?.trading_enabled === false;
+  const guardByCooldown = cooldownRemainingSec > 0;
+  const guardByCircuit = circuitState !== 'OFF';
+  const hasBrokerDown = brokers.some((broker) => broker.status === 'DOWN');
+  const hasError = dbSyncDegraded || hasBrokerDown;
+  const hasGuard = guardByToggle || guardByCooldown || guardByCircuit;
+  const systemState: SystemStatus['systemState'] = hasError
+    ? 'ERROR'
+    : hasGuard
+      ? 'GUARD'
+      : 'RUNNING';
+
+  const memoryUsageMb = toNullableNumber(params.runtimeMetric?.memory_mb ?? null);
+
+  return {
+    systemState,
+    tradingMode,
+    timeline: {
+      lastDataCollectedAtUtc,
+      lastSignalGeneratedAtUtc: params.lastSignalGeneratedAtUtc,
+      lastOrderExecutedAtUtc,
+    },
+    snapshotFreshness: {
+      ageSec: snapshotAgeSec,
+      level: snapshotFreshnessLevel(snapshotAgeSec),
+      checkedAtUtc: nowUtcIso(),
+    },
+    circuitBreaker: {
+      state: circuitState,
+      reason: latestCircuitEvent
+        ? (latestCircuitEvent.violation_type ?? latestCircuitEvent.event_type ?? 'risk_events')
+        : null,
+      triggeredAtUtc: latestCircuitEvent?.created_at ?? null,
+      cooldownUntilUtc,
+      cooldownRemainingSec,
+    },
+    systemHealth: {
+      dbConnection: 'UP',
+      memoryUsageMb,
+      recentErrorCount24h: countRecentErrors(params.riskRows, now),
+    },
+    skipReasonSummary: {
+      ...emptySkipReasonSummary(),
+      ...params.skipReasonSummary,
+    },
+    dbSync: {
+      status: dbSyncDegraded ? 'DEGRADED' : 'OK',
+      reason: dbSyncDegraded
+        ? (latestDbSyncEvent?.violation_type ??
+          latestDbSyncEvent?.event_type ??
+          'filled 주문은 있으나 positions 반영 상태 확인 필요')
+        : '정상',
+      checkedAtUtc: nowUtcIso(),
+    },
+    brokers,
+    dataFreshness,
+  };
+}
+
 export async function GET(req: Request) {
   const auth = await requireApiUser();
   if (auth instanceof NextResponse) return auth;
@@ -649,7 +1144,17 @@ export async function GET(req: Request) {
   try {
     const client = getSupabaseClient();
 
-    const [positionsRes, tradeExecutionsRes, dailyRes, workerRows] = await Promise.all([
+    const [
+      positionsRes,
+      tradeExecutionsRes,
+      dailyRes,
+      workerRows,
+      riskRows,
+      systemGuardRow,
+      lastSignalGeneratedAtUtc,
+      runtimeMetric,
+      skipReasonSummary,
+    ] = await Promise.all([
       client.from('positions').select('broker,market,symbol,qty,avg_price,updated_at').gt('qty', 0),
       client
         .from('trades')
@@ -664,6 +1169,11 @@ export async function GET(req: Request) {
         .order('date', { ascending: false })
         .limit(180),
       fetchWorkerRows(client),
+      fetchRecentRiskRows(client),
+      fetchSystemGuardRow(client),
+      fetchLatestSignalCreatedAt(client),
+      fetchLatestRuntimeMetric(client),
+      fetchSkipReasonSummary(client),
     ]);
 
     if (positionsRes.error) throw new Error(`positions 조회 실패: ${positionsRes.error.message}`);
@@ -788,9 +1298,17 @@ export async function GET(req: Request) {
       if (!market || !symbol || qty.lte(0)) return;
 
       const key = buildPositionKey(broker, market, symbol);
-      const realizedPnl = (pnlStateByKey.get(key)?.realized ?? new Big(0)).toFixed(2);
+      const pnlState = pnlStateByKey.get(key);
+      const realizedPnl = (pnlState?.realized ?? new Big(0)).toFixed(2);
+      const fallbackAvgPrice =
+        pnlState && pnlState.qty.gt(0) && pnlState.cost.gt(0)
+          ? pnlState.cost.div(pnlState.qty)
+          : null;
+      const effectiveAvgPrice = avgPrice.gt(0) ? avgPrice : fallbackAvgPrice;
+      const costBasisKnown = !!effectiveAvgPrice && effectiveAvgPrice.gt(0);
+      const invested =
+        costBasisKnown && effectiveAvgPrice ? qty.times(effectiveAvgPrice) : new Big(0);
 
-      const invested = qty.times(avgPrice);
       let priceEntry: PriceEntry | undefined;
 
       if (market === 'CRYPTO') {
@@ -803,12 +1321,18 @@ export async function GET(req: Request) {
       }
 
       const currentPrice = priceEntry?.price ?? null;
+      const priceAvailable = currentPrice !== null;
       const marketValue = currentPrice ? qty.times(currentPrice) : null;
-      const unrealizedPnl = marketValue ? marketValue.minus(invested) : null;
+      const unrealizedPnl = marketValue && costBasisKnown ? marketValue.minus(invested) : null;
       const pnl = unrealizedPnl
         ? unrealizedPnl.plus(asBigOrZero(realizedPnl))
         : asBigOrZero(realizedPnl);
-      const pnlRatePct = invested.gt(0) ? pnl.div(invested).times(100).toFixed(2) : null;
+      const pnlRatePct =
+        costBasisKnown && invested.gt(0) ? pnl.div(invested).times(100).toFixed(2) : null;
+      const notes: string[] = [];
+      if (!costBasisKnown) notes.push('평단 미확인');
+      if (!priceAvailable && market === 'CRYPTO') notes.push('거래지원종료(시세없음)');
+      const note = notes.length > 0 ? notes.join(' / ') : null;
 
       positions.push({
         id: key,
@@ -816,7 +1340,7 @@ export async function GET(req: Request) {
         market,
         symbol,
         qty: qty.toFixed(8),
-        avgPrice: avgPrice.gt(0) ? avgPrice.toFixed(8) : null,
+        avgPrice: costBasisKnown && effectiveAvgPrice ? effectiveAvgPrice.toFixed(8) : null,
         currentPrice: currentPrice ? currentPrice.toFixed(8) : null,
         invested: invested.toFixed(2),
         marketValue: marketValue ? marketValue.toFixed(2) : null,
@@ -826,6 +1350,9 @@ export async function GET(req: Request) {
         pnlRatePct,
         updatedAtUtc: row.updated_at,
         priceUpdatedAtUtc: priceEntry?.updatedAtUtc ?? null,
+        costBasisKnown,
+        priceAvailable,
+        note,
       });
 
       const target = byMarketAccumulator[market];
@@ -895,6 +1422,17 @@ export async function GET(req: Request) {
       };
     });
     const marketHealth = buildMarketHealth(workerRows);
+    const systemStatus = buildSystemStatus({
+      marketHealth,
+      workerRows,
+      executionRows,
+      positionsCount: positions.length,
+      riskRows,
+      systemGuardRow,
+      lastSignalGeneratedAtUtc,
+      runtimeMetric,
+      skipReasonSummary,
+    });
 
     const body: OpsSnapshot = {
       meta: {
@@ -904,6 +1442,7 @@ export async function GET(req: Request) {
         cacheHit: false,
       },
       updatedAt: nowUtcIso(),
+      systemStatus,
       total: {
         asset: formatMoney(totalAsset),
         invested: formatMoney(totalInvested),
