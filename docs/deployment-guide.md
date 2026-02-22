@@ -219,6 +219,7 @@ node dist/cli.js portfolio-signal \
 - `db-client`는 `ai_analysis_id` 타입 불일치 감지 시 자동으로 `null` 저장으로 전환해 신호 저장 중단을 방지
 - `trade-executor`는 동일 심볼 미소비 신호가 여러 건일 경우 최신 1건만 실행하고 구버전 신호는 자동 소비 처리
 - 서킷 브레이커 실현손익은 매도 체결 기준으로 계산되며, 미청산 매수는 미실현손익으로만 반영
+- `trade-executor`는 실체결(`filled`) 직후 `positions` 테이블을 즉시 동기화(BUY 가중평균, SELL 수량 차감/0이면 삭제)
 - 캔들 신선도 체크:
   - 코인(upbit): 최신 캔들 36시간 이내
   - 주식(kis/yf): 최신 캔들 96시간 이내

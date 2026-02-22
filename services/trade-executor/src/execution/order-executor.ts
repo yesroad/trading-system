@@ -37,6 +37,24 @@ function toAmountString(value: string | undefined): string {
   }
 }
 
+function toPositiveBig(value: unknown): Big {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const parsed = new Big(value);
+    return parsed.gt(0) ? parsed : new Big(0);
+  }
+
+  if (typeof value === 'string' && value.trim().length > 0) {
+    try {
+      const parsed = new Big(value.trim());
+      return parsed.gt(0) ? parsed : new Big(0);
+    } catch {
+      return new Big(0);
+    }
+  }
+
+  return new Big(0);
+}
+
 function resolveTradeCosts(orderResult: OrderResult): TradeCostInfo {
   return {
     feeAmount: toAmountString(orderResult.feeAmount),
@@ -51,6 +69,127 @@ function emptyTradeCosts(): TradeCostInfo {
     taxAmount: '0',
     source: 'UNAVAILABLE',
   };
+}
+
+async function syncPositionOnFilledTrade(params: {
+  symbol: string;
+  broker: string;
+  market: string;
+  side: 'BUY' | 'SELL';
+  qty: string;
+  price: string;
+}): Promise<void> {
+  const supabase = getSupabase();
+  const qty = toPositiveBig(params.qty);
+  const price = toPositiveBig(params.price);
+
+  if (qty.lte(0) || price.lte(0)) {
+    logger.warn('포지션 동기화 스킵: 체결 수량/가격이 유효하지 않음', {
+      symbol: params.symbol,
+      broker: params.broker,
+      market: params.market,
+      side: params.side,
+      qty: params.qty,
+      price: params.price,
+    });
+    return;
+  }
+
+  const { data: existing, error: fetchError } = await supabase
+    .from('positions')
+    .select('qty,avg_price')
+    .eq('broker', params.broker)
+    .eq('market', params.market)
+    .eq('symbol', params.symbol)
+    .maybeSingle();
+
+  if (fetchError) {
+    throw new Error(`포지션 조회 실패: ${fetchError.message}`);
+  }
+
+  const currentQty = toPositiveBig(existing?.qty);
+  const currentAvgPrice = toPositiveBig(existing?.avg_price);
+
+  if (params.side === 'BUY') {
+    const nextQty = currentQty.plus(qty);
+    const currentCost = currentQty.times(currentAvgPrice);
+    const buyCost = qty.times(price);
+    const nextAvgPrice = nextQty.gt(0) ? currentCost.plus(buyCost).div(nextQty) : new Big(0);
+
+    if (existing) {
+      const { error } = await supabase
+        .from('positions')
+        .update({
+          qty: nextQty.toString(),
+          avg_price: nextAvgPrice.toString(),
+          updated_at: nowIso(),
+        })
+        .eq('broker', params.broker)
+        .eq('market', params.market)
+        .eq('symbol', params.symbol);
+
+      if (error) {
+        throw new Error(`포지션 업데이트 실패(BUY): ${error.message}`);
+      }
+    } else {
+      const { error } = await supabase.from('positions').insert({
+        broker: params.broker,
+        market: params.market,
+        symbol: params.symbol,
+        qty: nextQty.toString(),
+        avg_price: nextAvgPrice.toString(),
+        created_at: nowIso(),
+        updated_at: nowIso(),
+      });
+
+      if (error) {
+        throw new Error(`포지션 생성 실패(BUY): ${error.message}`);
+      }
+    }
+
+    return;
+  }
+
+  if (!existing) {
+    logger.warn('SELL 체결 포지션 동기화 스킵: 기존 포지션 없음', {
+      symbol: params.symbol,
+      broker: params.broker,
+      market: params.market,
+      qty: qty.toString(),
+    });
+    return;
+  }
+
+  const nextQty = currentQty.minus(qty);
+
+  if (nextQty.lte(0)) {
+    const { error } = await supabase
+      .from('positions')
+      .delete()
+      .eq('broker', params.broker)
+      .eq('market', params.market)
+      .eq('symbol', params.symbol);
+
+    if (error) {
+      throw new Error(`포지션 삭제 실패(SELL): ${error.message}`);
+    }
+    return;
+  }
+
+  const { error } = await supabase
+    .from('positions')
+    .update({
+      qty: nextQty.toString(),
+      avg_price: currentAvgPrice.toString(),
+      updated_at: nowIso(),
+    })
+    .eq('broker', params.broker)
+    .eq('market', params.market)
+    .eq('symbol', params.symbol);
+
+  if (error) {
+    throw new Error(`포지션 업데이트 실패(SELL): ${error.message}`);
+  }
 }
 
 /**
@@ -151,6 +290,25 @@ export async function executeOrder(
         taxAmount: costs.taxAmount,
         costSource: costs.source,
       });
+
+      if (orderResult.status === 'SUCCESS' && !orderResult.dryRun) {
+        await syncPositionOnFilledTrade({
+          symbol,
+          broker,
+          market,
+          side,
+          qty: orderResult.executedQty ?? orderResult.requestedQty,
+          price: executedPrice,
+        }).catch((syncError) => {
+          logger.error('포지션 동기화 실패', {
+            symbol,
+            broker,
+            market,
+            side,
+            error: syncError instanceof Error ? syncError.message : String(syncError),
+          });
+        });
+      }
     } else {
       // 실패한 주문도 기록
       tradeId = await saveTrade({
