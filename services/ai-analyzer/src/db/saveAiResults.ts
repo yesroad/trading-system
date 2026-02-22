@@ -4,7 +4,7 @@ import type { MarketMode } from '../config/schedule.js';
 import type { AiLLMResult } from '../llm/resultSchema.js';
 import { generateSignalFromAIAnalysisWithDiagnostics } from '@workspace/trading-utils';
 import { logSignalGenerationFailure } from '@workspace/db-client';
-import { createLogger, serializeError } from '@workspace/shared-utils';
+import { createLogger, normalizeUuid, serializeError } from '@workspace/shared-utils';
 
 type RiskLevel = 'LOW' | 'MEDIUM' | 'HIGH';
 const logger = createLogger('ai-analyzer:save-ai-results');
@@ -25,6 +25,11 @@ function decisionToRiskLevel(decision: string): RiskLevel {
   if (decision === 'HOLD') return 'MEDIUM';
   if (decision === 'SELL') return 'MEDIUM';
   return 'LOW'; // BUY
+}
+
+function resolveSignalLinkAiAnalysisId(rawId: string | number | undefined): string | undefined {
+  if (typeof rawId !== 'string') return undefined;
+  return normalizeUuid(rawId) ?? undefined;
 }
 
 /**
@@ -103,20 +108,24 @@ export async function saveAiResults(
     let skipCount = 0;
 
     for (const row of insertedRows) {
-      const aiAnalysisId = (row as { id?: string | number }).id;
+      const rawAiAnalysisId = (row as { id?: string | number }).id;
+      const aiAnalysisId = resolveSignalLinkAiAnalysisId(rawAiAnalysisId);
       const symbol = (row as { symbol?: string }).symbol;
       const decision = (row as { decision?: string }).decision;
       const confidence = (row as { confidence?: number }).confidence;
       const summary = (row as { summary?: string }).summary;
 
-      if (
-        !aiAnalysisId ||
-        typeof symbol !== 'string' ||
-        typeof decision !== 'string' ||
-        typeof confidence !== 'number'
-      ) {
+      if (typeof symbol !== 'string' || typeof decision !== 'string' || typeof confidence !== 'number') {
         console.warn(`[Signal] 유효하지 않은 AI 결과 건너뜀 | row=${JSON.stringify(row)}`);
         continue;
+      }
+
+      if (rawAiAnalysisId !== undefined && rawAiAnalysisId !== null && !aiAnalysisId) {
+        logger.warn('ai_analysis_results.id가 UUID 형식이 아니어서 신호 연동을 생략합니다', {
+          symbol,
+          market,
+          rawAiAnalysisId,
+        });
       }
 
       // HOLD나 SKIP은 신호 생성하지 않음
@@ -133,7 +142,7 @@ export async function saveAiResults(
 
       try {
         const outcome = await generateSignalFromAIAnalysisWithDiagnostics({
-          aiAnalysisId: String(aiAnalysisId),
+          aiAnalysisId,
           symbol,
           market,
           broker: getBroker(market),
@@ -162,7 +171,7 @@ export async function saveAiResults(
           );
 
           await logSignalGenerationFailure({
-            aiAnalysisId: String(aiAnalysisId),
+            aiAnalysisId,
             symbol,
             market,
             failureReason: `[${failureCode}] ${failureReason}`,
@@ -175,7 +184,8 @@ export async function saveAiResults(
             logger.error('신호 생성 실패 추적 기록 오류', {
               symbol,
               market,
-              aiAnalysisId: String(aiAnalysisId),
+              aiAnalysisId: aiAnalysisId ?? null,
+              rawAiAnalysisId: rawAiAnalysisId ?? null,
               error: serializeError(err),
             });
           });
@@ -185,14 +195,15 @@ export async function saveAiResults(
         logger.error('신호 생성 중 예외 발생', {
           symbol,
           market,
-          aiAnalysisId: String(aiAnalysisId),
+          aiAnalysisId: aiAnalysisId ?? null,
+          rawAiAnalysisId: rawAiAnalysisId ?? null,
           error: serializedError,
         });
         skipCount++;
 
         // 예외 발생 - 추적 기록
         await logSignalGenerationFailure({
-          aiAnalysisId: String(aiAnalysisId),
+          aiAnalysisId,
           symbol,
           market,
           failureReason: `[SIGNAL_GENERATION_ERROR] ${serializedError.message}`,
@@ -205,7 +216,8 @@ export async function saveAiResults(
           logger.error('신호 생성 예외 추적 기록 오류', {
             symbol,
             market,
-            aiAnalysisId: String(aiAnalysisId),
+            aiAnalysisId: aiAnalysisId ?? null,
+            rawAiAnalysisId: rawAiAnalysisId ?? null,
             error: serializeError(err),
           });
         });
