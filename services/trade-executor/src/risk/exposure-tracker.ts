@@ -27,6 +27,26 @@ function normalizePositionMarket(market: string): Market | null {
   return null;
 }
 
+function parseNonNegativeBig(value: unknown): Big {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const parsed = new Big(value);
+    return parsed.gte(0) ? parsed : new Big(0);
+  }
+
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) return new Big(0);
+    try {
+      const parsed = new Big(trimmed);
+      return parsed.gte(0) ? parsed : new Big(0);
+    } catch {
+      return new Big(0);
+    }
+  }
+
+  return new Big(0);
+}
+
 /**
  * 현재 포지션 가치 계산
  *
@@ -87,13 +107,23 @@ export async function getCurrentPositionValue(params?: {
       : null;
 
     if (!latestPrice) {
-      logger.warn('현재가 조회 실패, 평균 단가 사용', {
-        symbol: position.symbol,
-        market: position.market,
-      });
       // 현재가를 못 찾으면 평균 단가 사용
-      const fallbackAvgPrice = position.avg_price ?? 0;
-      const positionValue = new Big(position.qty).times(new Big(fallbackAvgPrice));
+      const fallbackAvgPrice = parseNonNegativeBig(position.avg_price);
+      const positionValue = new Big(position.qty).times(fallbackAvgPrice);
+
+      if (fallbackAvgPrice.gt(0)) {
+        logger.warn('현재가 조회 실패, 평균 단가 사용', {
+          symbol: position.symbol,
+          market: position.market,
+          fallbackAvgPrice: fallbackAvgPrice.toString(),
+        });
+      } else {
+        logger.debug('현재가 조회 실패(평균 단가 0, 평가 영향 없음)', {
+          symbol: position.symbol,
+          market: position.market,
+        });
+      }
+
       totalValue = totalValue.plus(positionValue);
       continue;
     }
