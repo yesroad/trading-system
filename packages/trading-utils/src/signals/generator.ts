@@ -1,6 +1,6 @@
 import Big from 'big.js';
 import { DateTime } from 'luxon';
-import { createLogger, nowIso } from '@workspace/shared-utils';
+import { createLogger, nowIso, serializeError } from '@workspace/shared-utils';
 import { insertTradingSignal } from '@workspace/db-client';
 import { calculateATRStopLoss, calculateATRStopLossShort } from '@workspace/trading-utils';
 import type {
@@ -480,22 +480,22 @@ export async function generateSignalFromAIAnalysisWithDiagnostics(
       failure: null,
     };
   } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error);
+    const serializedError = serializeError(error);
+    const errorMessage = serializedError.message;
     const failure = createFailure({
       failureType: 'error',
       failureCode: 'SIGNAL_GENERATION_ERROR',
       failureReason: errorMessage,
       failureMeta: {
-        name: error instanceof Error ? error.name : 'UnknownError',
-        stack: error instanceof Error ? error.stack : undefined,
+        ...serializedError,
       },
     });
 
     logger.error('신호 생성 중 에러 발생', {
       symbol: params.symbol,
       market: params.market,
-      error,
       failCode: failure.failureCode,
+      error: serializedError,
     });
     return {
       signal: null,
