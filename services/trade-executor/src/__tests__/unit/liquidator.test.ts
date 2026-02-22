@@ -207,4 +207,23 @@ describe('liquidateAllUpbitPositions', () => {
     const notifyArgs = vi.mocked(deps.notify).mock.calls[0];
     expect(notifyArgs![0]).toContain('청산 완료');
   });
+
+  it('비조치성 오류(최소금액/상장폐지/잔고부족)는 실패가 아닌 스킵으로 집계한다', async () => {
+    deps = makeDeps({
+      placeMarketSell: vi.fn().mockResolvedValue({
+        success: false,
+        message:
+          'Upbit 주문 실패(400): 주문 가능한 최소금액은 5000KRW 입니다. 시장가 매도 시 주문금액은 주문 수량 * 매수 1호가로 계산합니다.',
+      }),
+      sleep: vi.fn().mockResolvedValue(undefined),
+    });
+
+    const result = await liquidateAllUpbitPositions(deps, { dryRun: false });
+
+    expect(result.failed).toBe(0);
+    expect(result.skipped).toBe(2);
+    const notifyArgs = vi.mocked(deps.notify).mock.calls.at(-1);
+    expect(notifyArgs?.[0]).toContain('청산 완료');
+    expect(notifyArgs?.[0]).not.toContain('청산 실패');
+  });
 });
