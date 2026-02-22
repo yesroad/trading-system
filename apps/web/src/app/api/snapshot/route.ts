@@ -117,6 +117,40 @@ type DbNotificationEventRow = {
   created_at: string | null;
 };
 
+type DbDashboardApiCacheRow = {
+  cache_key: string | null;
+  payload: unknown;
+  updated_at: string | null;
+};
+
+type SnapshotLkgPayload = {
+  timeline?: {
+    lastDataCollectedAtUtc?: string | null;
+    lastSignalGeneratedAtUtc?: string | null;
+    lastOrderExecutedAtUtc?: string | null;
+  };
+  memoryUsageMb?: number | null;
+  marketLastEventAtUtcByMarket?: Partial<Record<MarketCode, string>>;
+  brokerLastSuccessAtUtcByBroker?: Partial<Record<'UPBIT' | 'KIS' | 'YF', string>>;
+};
+
+type UntypedSupabaseClient = {
+  from: (table: string) => {
+    select: (...args: unknown[]) => {
+      eq: (...args: unknown[]) => {
+        maybeSingle: () => Promise<{
+          data: unknown;
+          error: { code?: string; message: string } | null;
+        }>;
+      };
+    };
+    upsert: (
+      values: Record<string, unknown>,
+      options?: { onConflict?: string },
+    ) => Promise<{ error: { code?: string; message: string } | null }>;
+  };
+};
+
 type PriceEntry = {
   price: Big;
   updatedAtUtc: string;
@@ -146,6 +180,7 @@ const MARKET_ENABLED_BY_ENV: Record<MarketCode, boolean> = {
   US: envBooleanServer('ENABLE_US', true),
   CRYPTO: envBooleanServer('ENABLE_CRYPTO', true),
 };
+const SNAPSHOT_LKG_CACHE_KEY = 'ops_snapshot_lkg_v1';
 
 let cacheEntry: CacheEntry | null = null;
 let supabase: ReturnType<typeof createClient> | null = null;
@@ -806,6 +841,119 @@ async function fetchSkipReasonSummary(
   return out;
 }
 
+function asNullableIsoString(value: unknown): string | null {
+  if (typeof value !== 'string' || value.trim().length === 0) return null;
+  return toUtcMillis(value) === null ? null : value;
+}
+
+function parseSnapshotLkgPayload(value: unknown): SnapshotLkgPayload | null {
+  const payload = asRecord(value);
+  if (!payload) return null;
+
+  const timelineRecord = asRecord(payload.timeline);
+  const marketRecord = asRecord(payload.marketLastEventAtUtcByMarket);
+  const brokerRecord = asRecord(payload.brokerLastSuccessAtUtcByBroker);
+
+  const marketLastEventAtUtcByMarket: Partial<Record<MarketCode, string>> = {};
+  MARKET_CODES.forEach((market) => {
+    const iso = asNullableIsoString(marketRecord?.[market]);
+    if (iso) marketLastEventAtUtcByMarket[market] = iso;
+  });
+
+  const brokerLastSuccessAtUtcByBroker: Partial<Record<'UPBIT' | 'KIS' | 'YF', string>> = {};
+  (['UPBIT', 'KIS', 'YF'] as const).forEach((broker) => {
+    const iso = asNullableIsoString(brokerRecord?.[broker]);
+    if (iso) brokerLastSuccessAtUtcByBroker[broker] = iso;
+  });
+
+  return {
+    timeline: {
+      lastDataCollectedAtUtc: asNullableIsoString(timelineRecord?.lastDataCollectedAtUtc),
+      lastSignalGeneratedAtUtc: asNullableIsoString(timelineRecord?.lastSignalGeneratedAtUtc),
+      lastOrderExecutedAtUtc: asNullableIsoString(timelineRecord?.lastOrderExecutedAtUtc),
+    },
+    memoryUsageMb: toNullableNumber(payload.memoryUsageMb),
+    marketLastEventAtUtcByMarket,
+    brokerLastSuccessAtUtcByBroker,
+  };
+}
+
+async function fetchSnapshotLkgCache(
+  client: ReturnType<typeof createClient>,
+): Promise<SnapshotLkgPayload | null> {
+  const untyped = client as unknown as UntypedSupabaseClient;
+
+  const res = await untyped
+    .from('dashboard_api_cache')
+    .select('cache_key,payload,updated_at')
+    .eq('cache_key', SNAPSHOT_LKG_CACHE_KEY)
+    .maybeSingle();
+
+  if (res.error) {
+    const code = (res.error as { code?: string }).code;
+    if (code === '42P01' || code === '42703') return null;
+    return null;
+  }
+
+  const row = (res.data ?? null) as DbDashboardApiCacheRow | null;
+  if (!row) return null;
+  return parseSnapshotLkgPayload(row.payload);
+}
+
+async function saveSnapshotLkgCache(
+  client: ReturnType<typeof createClient>,
+  params: {
+    systemStatus: SystemStatus;
+    marketHealth: Record<MarketCode, MarketHealth>;
+  },
+): Promise<void> {
+  const untyped = client as unknown as UntypedSupabaseClient;
+
+  const marketLastEventAtUtcByMarket: Partial<Record<MarketCode, string>> = {};
+  MARKET_CODES.forEach((market) => {
+    const iso = asNullableIsoString(params.marketHealth[market].lastEventAtUtc);
+    if (iso) marketLastEventAtUtcByMarket[market] = iso;
+  });
+
+  const brokerLastSuccessAtUtcByBroker: Partial<Record<'UPBIT' | 'KIS' | 'YF', string>> = {};
+  params.systemStatus.brokers.forEach((broker) => {
+    const iso = asNullableIsoString(broker.lastSuccessAtUtc);
+    if (!iso) return;
+    brokerLastSuccessAtUtcByBroker[broker.broker] = iso;
+  });
+
+  const payload: SnapshotLkgPayload = {
+    timeline: {
+      lastDataCollectedAtUtc: asNullableIsoString(
+        params.systemStatus.timeline.lastDataCollectedAtUtc,
+      ),
+      lastSignalGeneratedAtUtc: asNullableIsoString(
+        params.systemStatus.timeline.lastSignalGeneratedAtUtc,
+      ),
+      lastOrderExecutedAtUtc: asNullableIsoString(
+        params.systemStatus.timeline.lastOrderExecutedAtUtc,
+      ),
+    },
+    memoryUsageMb: params.systemStatus.systemHealth.memoryUsageMb,
+    marketLastEventAtUtcByMarket,
+    brokerLastSuccessAtUtcByBroker,
+  };
+
+  const { error } = await untyped.from('dashboard_api_cache').upsert(
+    {
+      cache_key: SNAPSHOT_LKG_CACHE_KEY,
+      payload,
+      updated_at: nowUtcIso(),
+    },
+    { onConflict: 'cache_key' },
+  );
+
+  if (error) {
+    const code = (error as { code?: string }).code;
+    if (code === '42P01' || code === '42703') return;
+  }
+}
+
 function buildMarketHealth(rows: DbWorkerStatusRow[]): Record<MarketCode, MarketHealth> {
   const now = DateTime.utc();
   const out = {} as Record<MarketCode, MarketHealth>;
@@ -914,11 +1062,14 @@ function resolveCooldownUntilUtc(row: DbSystemGuardRow | null): string | null {
   return generic ?? breaker;
 }
 
-function toNullableNumber(value: number | string | null | undefined): number | null {
+function toNullableNumber(value: unknown): number | null {
   if (value === null || value === undefined) return null;
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : null;
+  if (typeof value === 'string') {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
 }
 
 function latestIso(values: Array<string | null | undefined>): string | null {
@@ -968,6 +1119,7 @@ function buildSystemStatus(params: {
   lastSignalGeneratedAtUtc: string | null;
   runtimeMetric: DbRuntimeMetricRow | null;
   skipReasonSummary: Record<SkipReasonCode, number>;
+  snapshotLkgCache: SnapshotLkgPayload | null;
 }): SystemStatus {
   const now = DateTime.utc();
   const tradingMode = inferTradingMode(params.workerRows, params.executionRows);
@@ -1013,25 +1165,40 @@ function buildSystemStatus(params: {
     {
       broker: 'UPBIT',
       status: resolveBrokerStatus(params.marketHealth.CRYPTO),
-      lastSuccessAtUtc: params.marketHealth.CRYPTO.lastEventAtUtc,
+      lastSuccessAtUtc:
+        params.marketHealth.CRYPTO.lastEventAtUtc ??
+        params.snapshotLkgCache?.brokerLastSuccessAtUtcByBroker?.UPBIT ??
+        params.snapshotLkgCache?.marketLastEventAtUtcByMarket?.CRYPTO ??
+        null,
       message: params.marketHealth.CRYPTO.reason,
     },
     {
       broker: 'KIS',
       status: resolveBrokerStatus(params.marketHealth.KR),
-      lastSuccessAtUtc: params.marketHealth.KR.lastEventAtUtc,
+      lastSuccessAtUtc:
+        params.marketHealth.KR.lastEventAtUtc ??
+        params.snapshotLkgCache?.brokerLastSuccessAtUtcByBroker?.KIS ??
+        params.snapshotLkgCache?.marketLastEventAtUtcByMarket?.KR ??
+        null,
       message: params.marketHealth.KR.reason,
     },
     {
       broker: 'YF',
       status: resolveBrokerStatus(params.marketHealth.US),
-      lastSuccessAtUtc: params.marketHealth.US.lastEventAtUtc,
+      lastSuccessAtUtc:
+        params.marketHealth.US.lastEventAtUtc ??
+        params.snapshotLkgCache?.brokerLastSuccessAtUtcByBroker?.YF ??
+        params.snapshotLkgCache?.marketLastEventAtUtcByMarket?.US ??
+        null,
       message: params.marketHealth.US.reason,
     },
   ];
 
   const dataFreshness = MARKET_CODES.map((market) => {
-    const lastUpdatedAtUtc = params.marketHealth[market].lastEventAtUtc;
+    const lastUpdatedAtUtc =
+      params.marketHealth[market].lastEventAtUtc ??
+      params.snapshotLkgCache?.marketLastEventAtUtcByMarket?.[market] ??
+      null;
     const lastMs = toUtcMillis(lastUpdatedAtUtc);
     const delayMs = lastMs === null ? null : Math.max(0, now.toMillis() - lastMs);
     return {
@@ -1053,13 +1220,28 @@ function buildSystemStatus(params: {
     circuitState = 'ON';
   }
 
-  const lastDataCollectedAtUtc = latestIso(
-    MARKET_CODES.map((market) => params.marketHealth[market].lastEventAtUtc),
-  );
-  const lastOrderExecutedAtUtc = latestOrderExecutedAt(params.executionRows);
+  const lastDataCollectedAtUtc =
+    latestIso(
+      MARKET_CODES.map(
+        (market) =>
+          params.marketHealth[market].lastEventAtUtc ??
+          params.snapshotLkgCache?.marketLastEventAtUtcByMarket?.[market] ??
+          null,
+      ),
+    ) ??
+    params.snapshotLkgCache?.timeline?.lastDataCollectedAtUtc ??
+    null;
+  const lastOrderExecutedAtUtc =
+    latestOrderExecutedAt(params.executionRows) ??
+    params.snapshotLkgCache?.timeline?.lastOrderExecutedAtUtc ??
+    null;
+  const lastSignalGeneratedAtUtc =
+    params.lastSignalGeneratedAtUtc ??
+    params.snapshotLkgCache?.timeline?.lastSignalGeneratedAtUtc ??
+    null;
   const freshnessAnchorUtc = latestIso([
     lastDataCollectedAtUtc,
-    params.lastSignalGeneratedAtUtc,
+    lastSignalGeneratedAtUtc,
     lastOrderExecutedAtUtc,
   ]);
   const freshnessAnchorMs = toUtcMillis(freshnessAnchorUtc);
@@ -1080,14 +1262,16 @@ function buildSystemStatus(params: {
       ? 'GUARD'
       : 'RUNNING';
 
-  const memoryUsageMb = toNullableNumber(params.runtimeMetric?.memory_mb ?? null);
+  const memoryUsageMb = toNullableNumber(
+    params.runtimeMetric?.memory_mb ?? params.snapshotLkgCache?.memoryUsageMb ?? null,
+  );
 
   return {
     systemState,
     tradingMode,
     timeline: {
       lastDataCollectedAtUtc,
-      lastSignalGeneratedAtUtc: params.lastSignalGeneratedAtUtc,
+      lastSignalGeneratedAtUtc,
       lastOrderExecutedAtUtc,
     },
     snapshotFreshness: {
@@ -1154,6 +1338,7 @@ export async function GET(req: Request) {
       lastSignalGeneratedAtUtc,
       runtimeMetric,
       skipReasonSummary,
+      snapshotLkgCache,
     ] = await Promise.all([
       client.from('positions').select('broker,market,symbol,qty,avg_price,updated_at').gt('qty', 0),
       client
@@ -1174,6 +1359,7 @@ export async function GET(req: Request) {
       fetchLatestSignalCreatedAt(client),
       fetchLatestRuntimeMetric(client),
       fetchSkipReasonSummary(client),
+      fetchSnapshotLkgCache(client),
     ]);
 
     if (positionsRes.error) throw new Error(`positions 조회 실패: ${positionsRes.error.message}`);
@@ -1432,6 +1618,12 @@ export async function GET(req: Request) {
       lastSignalGeneratedAtUtc,
       runtimeMetric,
       skipReasonSummary,
+      snapshotLkgCache,
+    });
+
+    await saveSnapshotLkgCache(client, {
+      systemStatus,
+      marketHealth,
     });
 
     const body: OpsSnapshot = {

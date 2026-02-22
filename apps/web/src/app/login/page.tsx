@@ -1,6 +1,7 @@
 import { redirect } from 'next/navigation';
 import { isAllowedEmail } from '@/lib/auth/allowed-emails';
-import { envServer } from '@/lib/env.server';
+import { envOptionalServer, envServer } from '@/lib/env.server';
+import { resolvePublicUrl } from '@/lib/public-url';
 import { createSupabaseServerClient } from '@/lib/supabase/server';
 import { LoginForm } from './login-form';
 
@@ -17,7 +18,13 @@ export default async function LoginPage() {
     redirect('/auth/logout?reason=forbidden');
   }
 
-  const appUrl = envServer('NEXT_PUBLIC_APP_URL');
+  const appUrl = resolvePublicUrl({
+    candidates: [
+      envOptionalServer('NEXT_PUBLIC_APP_URL'),
+      envOptionalServer('NEXT_PUBLIC_PUBLIC_URL'),
+      envOptionalServer('PUBLIC_APP_URL'),
+    ],
+  });
   const supabaseUrl = envServer('NEXT_PUBLIC_SUPABASE_URL');
   const supabaseAnonKey = envServer('NEXT_PUBLIC_SUPABASE_ANON_KEY');
 
