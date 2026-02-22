@@ -3,7 +3,7 @@ import { createLogger } from '@workspace/shared-utils';
 import { validateLeverage as validateLeverageUtil, getMaxLeverage } from '@workspace/trading-utils';
 import { getAccountSize } from './position-sizer.js';
 import { getCurrentPositionValue } from './exposure-tracker.js';
-import type { LeverageValidationResult, Broker } from './types.js';
+import type { LeverageValidationResult, Broker, Market } from './types.js';
 
 const logger = createLogger('leverage-manager');
 
@@ -20,9 +20,10 @@ const logger = createLogger('leverage-manager');
 export async function validateLeverage(params: {
   symbol: string;
   broker: Broker;
+  market?: Market;
   positionValue: Big;
 }): Promise<LeverageValidationResult> {
-  const { symbol, broker, positionValue } = params;
+  const { symbol, broker, market, positionValue } = params;
 
   logger.debug('레버리지 검증 시작', {
     symbol,
@@ -30,11 +31,14 @@ export async function validateLeverage(params: {
     positionValue: positionValue.toString(),
   });
 
-  // 계좌 크기 조회
-  const accountSize = await getAccountSize(broker);
+  // 계좌 기준값(현금 + 기존 포지션 가치) 조회
+  const cash = await getAccountSize(broker, market);
+  const currentPositionValue = await getCurrentPositionValue({ broker, market });
+  const accountSize = cash.plus(currentPositionValue);
+  const effectiveAccountSize = accountSize.gt(0) ? accountSize : new Big(1);
 
   // trading-utils의 검증 함수 사용
-  const result = validateLeverageUtil(symbol, positionValue, accountSize);
+  const result = validateLeverageUtil(symbol, positionValue, effectiveAccountSize);
 
   if (!result.valid) {
     logger.warn('레버리지 제한 위반', {
@@ -64,22 +68,26 @@ export async function validateLeverage(params: {
  */
 export async function validatePortfolioLeverage(params: {
   broker: Broker;
+  market?: Market;
   newPositionValue: Big;
 }): Promise<LeverageValidationResult> {
-  const { broker, newPositionValue } = params;
+  const { broker, market, newPositionValue } = params;
 
   logger.debug('포트폴리오 레버리지 검증 시작', {
     broker,
+    market,
     newPositionValue: newPositionValue.toString(),
   });
 
   // 현재 보유 포지션 가치 조회
-  const currentPositionValue = await getCurrentPositionValue({ broker });
-  const accountSize = await getAccountSize(broker);
+  const currentPositionValue = await getCurrentPositionValue({ broker, market });
+  const cash = await getAccountSize(broker, market);
+  const accountSize = cash.plus(currentPositionValue);
+  const effectiveAccountSize = accountSize.gt(0) ? accountSize : new Big(1);
 
   // 총 포지션 가치 = 현재 포지션 + 새 포지션
   const totalPositionValue = currentPositionValue.plus(newPositionValue);
-  const totalLeverage = totalPositionValue.div(accountSize);
+  const totalLeverage = totalPositionValue.div(effectiveAccountSize);
   const maxLeverage = new Big(1.0);
 
   logger.debug('포트폴리오 레버리지 계산', {
@@ -87,7 +95,8 @@ export async function validatePortfolioLeverage(params: {
     currentPositionValue: currentPositionValue.toString(),
     newPositionValue: newPositionValue.toString(),
     totalPositionValue: totalPositionValue.toString(),
-    accountSize: accountSize.toString(),
+    cash: cash.toString(),
+    accountSize: effectiveAccountSize.toString(),
     totalLeverage: totalLeverage.toFixed(2),
   });
 
