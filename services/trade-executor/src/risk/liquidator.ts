@@ -2,7 +2,14 @@ import { createHash } from 'crypto';
 import { randomUUID } from 'crypto';
 import Big from 'big.js';
 import jwt from 'jsonwebtoken';
-import { createLogger, createBackoff, envBoolean, envNumber, requireEnv, sleep as defaultSleep } from '@workspace/shared-utils';
+import {
+  createLogger,
+  createBackoff,
+  envBoolean,
+  envNumber,
+  requireEnv,
+  sleep as defaultSleep,
+} from '@workspace/shared-utils';
 import { getSupabase } from '@workspace/db-client';
 import { nowIso } from '@workspace/shared-utils';
 
@@ -180,6 +187,14 @@ export async function saveLiquidationRecord(record: LiquidatePositionResult): Pr
       source: 'circuit_breaker_liquidation',
       dryRun: record.dryRun,
       attempts: record.attempts,
+      costs: {
+        feeAmount: '0',
+        taxAmount: '0',
+        source: 'UNAVAILABLE',
+        provider: 'UPBIT',
+        reason: 'LIQUIDATION_ORDER_PENDING_RECONCILE',
+        orderState: null,
+      },
     },
   };
 

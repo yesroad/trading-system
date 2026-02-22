@@ -106,7 +106,9 @@
 - `fee_amount`, `tax_amount` 컬럼이 존재하면 별도 컬럼에 저장
 - 컬럼이 없으면 `metadata.costs`에 fallback 저장
 - `metadata.costs.source`로 원천 구분 (`BROKER` | `UNAVAILABLE`)
+- `filled` 거래의 `price<=0`이면 비용 정산 워커가 Upbit 주문 상세(`avg_price`/체결내역)로 체결가를 후보정
 - 일일 P&L/Outcome 계산 시 수수료/세금을 차감한 순손익(net) 기준 사용
+- Outcome 추적은 체결가(`price>0`)가 확정된 청산 거래만 집계한다.
 - `SKIPPED` 주문은 `trades.status='simulated'`로 기록되어 실패율 집계 노이즈를 줄인다.
 
 ## 9. system_guard 상태 전이

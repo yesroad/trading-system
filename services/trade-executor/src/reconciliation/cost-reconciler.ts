@@ -23,6 +23,7 @@ type ReconcileTradeRow = {
   status?: string;
   order_id?: string | null;
   symbol?: string | null;
+  price?: string | number | null;
   fee_amount?: string | number | null;
   tax_amount?: string | number | null;
   metadata?: unknown;
@@ -30,8 +31,14 @@ type ReconcileTradeRow = {
 
 type UpbitOrderDetail = {
   state?: 'wait' | 'watch' | 'done' | 'cancel';
+  price?: string;
+  avg_price?: string;
+  executed_volume?: string;
   paid_fee?: string;
   trades?: Array<{
+    price?: string;
+    volume?: string;
+    funds?: string;
     fee?: string;
   }>;
 };
@@ -48,6 +55,7 @@ type ReconcileUpdate = {
   provider: 'UPBIT' | 'KIS';
   reason?: string | null;
   orderState?: string | null;
+  executedPrice?: string | null;
 };
 
 const COST_RECONCILE_ENABLED = envBoolean('COST_RECONCILE_ENABLED', true);
@@ -98,6 +106,16 @@ function parseAmount(value: unknown): string | null {
   return null;
 }
 
+function parsePositiveAmount(value: unknown): string | null {
+  const parsed = parseAmount(value);
+  if (parsed === null) return null;
+  try {
+    return new Big(parsed).gt(0) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 function mergeMetadataCosts(metadata: unknown, update: ReconcileUpdate): Record<string, unknown> {
   const metadataRecord = asRecord(metadata) ?? {};
   const currentCosts = asRecord(metadataRecord.costs) ?? {};
@@ -129,13 +147,18 @@ function resolveCostSource(metadata: unknown): string | null {
   return source;
 }
 
+function hasValidTradePrice(row: ReconcileTradeRow): boolean {
+  const parsed = parsePositiveAmount(row.price);
+  return parsed !== null;
+}
+
 function shouldReconcile(row: ReconcileTradeRow): boolean {
   if (row.status !== 'filled') return false;
   if (!row.order_id || row.order_id.trim().length === 0) return false;
   if (row.broker !== 'UPBIT' && row.broker !== 'KIS') return false;
 
   const source = resolveCostSource(row.metadata);
-  if (source === 'BROKER') return false;
+  if (source === 'BROKER' && hasValidTradePrice(row)) return false;
   if (row.broker === 'KIS' && source === 'UNAVAILABLE') return false;
   return true;
 }
@@ -240,6 +263,56 @@ function resolveUpbitFee(detail: UpbitOrderDetail | null): string | null {
   return hasAnyFee ? totalFee.toString() : null;
 }
 
+function resolveWeightedPriceFromTrades(detail: UpbitOrderDetail): string | null {
+  const trades = detail.trades;
+  if (!Array.isArray(trades) || trades.length === 0) return null;
+
+  let totalNotional = new Big(0);
+  let totalVolume = new Big(0);
+
+  for (const trade of trades) {
+    const price = parsePositiveAmount(trade?.price);
+    const volume = parsePositiveAmount(trade?.volume);
+
+    if (price !== null && volume !== null) {
+      const priceBig = new Big(price);
+      const volumeBig = new Big(volume);
+      totalNotional = totalNotional.plus(priceBig.times(volumeBig));
+      totalVolume = totalVolume.plus(volumeBig);
+      continue;
+    }
+
+    const funds = parsePositiveAmount(trade?.funds);
+    if (funds !== null && volume !== null) {
+      const fundsBig = new Big(funds);
+      const volumeBig = new Big(volume);
+      totalNotional = totalNotional.plus(fundsBig);
+      totalVolume = totalVolume.plus(volumeBig);
+    }
+  }
+
+  if (totalVolume.lte(0)) return null;
+  return totalNotional.div(totalVolume).toString();
+}
+
+function resolveUpbitExecutedPrice(detail: UpbitOrderDetail | null): string | null {
+  if (!detail) return null;
+
+  const avgPrice = parsePositiveAmount(detail.avg_price);
+  if (avgPrice !== null) return avgPrice;
+
+  const directPrice = parsePositiveAmount(detail.price);
+  const executedVolume = parsePositiveAmount(detail.executed_volume);
+  if (directPrice !== null && executedVolume !== null) {
+    return directPrice;
+  }
+
+  const weighted = resolveWeightedPriceFromTrades(detail);
+  if (weighted !== null) return weighted;
+
+  return null;
+}
+
 async function updateTradeCosts(row: ReconcileTradeRow, update: ReconcileUpdate): Promise<void> {
   const tradeId = row.id;
   if (!tradeId) return;
@@ -249,6 +322,7 @@ async function updateTradeCosts(row: ReconcileTradeRow, update: ReconcileUpdate)
   const payloadWithColumns = {
     fee_amount: update.feeAmount,
     tax_amount: update.taxAmount,
+    ...(update.executedPrice ? { price: update.executedPrice } : {}),
     metadata,
   };
 
@@ -275,6 +349,8 @@ async function reconcileUpbitTrade(row: ReconcileTradeRow): Promise<'updated' | 
 
   const detail = await fetchUpbitOrderDetailUntilFinal(orderId);
   const feeAmount = resolveUpbitFee(detail);
+  const executedPrice = resolveUpbitExecutedPrice(detail);
+  const shouldUpdatePrice = !hasValidTradePrice(row) && executedPrice !== null;
   const currentTax = parseAmount(row.tax_amount) ?? '0';
 
   if (feeAmount === null) {
@@ -285,6 +361,7 @@ async function reconcileUpbitTrade(row: ReconcileTradeRow): Promise<'updated' | 
       provider: 'UPBIT',
       reason: 'UPBIT_ORDER_DETAIL_UNAVAILABLE',
       orderState: detail?.state ?? null,
+      executedPrice: shouldUpdatePrice ? executedPrice : null,
     });
     return 'unavailable';
   }
@@ -296,6 +373,7 @@ async function reconcileUpbitTrade(row: ReconcileTradeRow): Promise<'updated' | 
     provider: 'UPBIT',
     reason: null,
     orderState: detail?.state ?? null,
+    executedPrice: shouldUpdatePrice ? executedPrice : null,
   });
 
   return 'updated';
@@ -330,7 +408,9 @@ async function loadCandidateTrades(): Promise<ReconcileTradeRow[]> {
 
   const { data, error } = await supabase
     .from('trades')
-    .select('id, broker, market, status, order_id, symbol, fee_amount, tax_amount, metadata, executed_at')
+    .select(
+      'id, broker, market, status, order_id, symbol, price, fee_amount, tax_amount, metadata, executed_at',
+    )
     .eq('status', 'filled')
     .not('order_id', 'is', null)
     .gte('executed_at', fromIso)

@@ -68,6 +68,11 @@ function resolveTradeCost(
   return readCostFromMetadata(trade.metadata, metadataKey);
 }
 
+function hasValidFilledPrice(trade: TradeRow): boolean {
+  const price = toNumber(trade.price);
+  return price !== null && price > 0;
+}
+
 async function findEntryTrade(params: {
   symbol: string;
   side: 'BUY' | 'SELL';
@@ -224,8 +229,19 @@ export async function trackCompletedTrades(): Promise<void> {
           continue;
         }
 
-        // 4. 첫 번째 청산 거래로 Outcome 업데이트
-        const exitTrade = exitTrades[0] as TradeRow;
+        // 4. 체결가가 유효한 첫 번째 청산 거래로 Outcome 업데이트
+        const exitTrade = (exitTrades as TradeRow[]).find(
+          (trade) => hasValidFilledPrice(trade) && typeof trade.executed_at === 'string',
+        );
+        if (!exitTrade) {
+          logger.debug('청산 거래 체결가 미확정 - 다음 주기 재시도', {
+            aceLogId,
+            symbol,
+            candidates: exitTrades.length,
+          });
+          continue;
+        }
+
         const exitPrice = toNumber(exitTrade.price);
         const exitTime = exitTrade.executed_at ?? null;
 
