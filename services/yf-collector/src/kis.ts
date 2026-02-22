@@ -288,6 +288,19 @@ export async function fetchOverseasAccountSnapshot(): Promise<KisOverseasAccount
 
     return snapshot;
   } catch (e) {
+    if (e instanceof TokenCooldownError) {
+      if (cachedSnapshot) {
+        return {
+          ...cachedSnapshot.value,
+          source: 'cache',
+        };
+      }
+      return {
+        cash: null,
+        positions: [],
+        source: 'fallback-empty',
+      };
+    }
     console.error('[yf-collector] 해외계좌 스냅샷 조회 예외:', e);
     if (cachedSnapshot) {
       return {

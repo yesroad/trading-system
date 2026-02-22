@@ -196,6 +196,9 @@ export async function fetchAccountSnapshot(): Promise<KisAccountSnapshot> {
 
     return snapshot;
   } catch (e) {
+    if (e instanceof TokenCooldownError) {
+      return cachedSnapshot?.value ?? { cash: null, positions: [] };
+    }
     console.error('[kis-collector] 계좌 스냅샷 조회 예외:', e);
     return cachedSnapshot?.value ?? { cash: null, positions: [] };
   }
