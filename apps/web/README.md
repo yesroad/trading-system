@@ -18,6 +18,13 @@ yarn lint
 - 보호 API: `/api/snapshot`, `/api/trade-history`, `/api/trading-signals`, `/api/risk-events`
 - 허용 이메일 화이트리스트: `ALLOWED_EMAILS`
 
+## 대시보드 데이터 규칙
+
+- 대시보드 마켓 코드는 `CRYPTO | KR | US`를 사용한다.
+- DB 원본 값이 `KRX`인 경우 API 레이어에서 `KR`로 정규화한다.
+- `/api/trade-history`, `/api/snapshot`는 `trade_executions`가 아니라 `trades` 테이블을 사용한다.
+- `/api/risk-events`는 이벤트별 시장을 유추해(`symbol`, `violation_details`) 마켓 필터를 지원한다.
+
 ## 필수 환경변수
 
 ```bash

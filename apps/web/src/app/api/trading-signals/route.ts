@@ -6,6 +6,30 @@ import type { TradingSignalsResponse } from '@/types/api/trading-signals';
 
 export const runtime = 'nodejs';
 
+type ApiMarketCode = 'CRYPTO' | 'KR' | 'US';
+type DbMarketCode = 'CRYPTO' | 'KRX' | 'US';
+
+function normalizeInputMarket(raw: string | null): ApiMarketCode | null {
+  const value = String(raw ?? '')
+    .trim()
+    .toUpperCase();
+  if (!value) return null;
+  if (value === 'CRYPTO' || value === 'COIN') return 'CRYPTO';
+  if (value === 'KR' || value === 'KRX' || value === 'KOREA') return 'KR';
+  if (value === 'US' || value === 'USA' || value === 'NYSE' || value === 'NASDAQ') return 'US';
+  return null;
+}
+
+function toDbMarket(market: ApiMarketCode | null): DbMarketCode | undefined {
+  if (!market) return undefined;
+  if (market === 'KR') return 'KRX';
+  return market;
+}
+
+function toApiMarket(market: string): ApiMarketCode {
+  return market === 'KRX' ? 'KR' : (market as ApiMarketCode);
+}
+
 export async function GET(req: Request) {
   try {
     const auth = await requireApiUser();
@@ -16,12 +40,15 @@ export async function GET(req: Request) {
     const minConfidenceParam = url.searchParams.get('minConfidence');
 
     // 파라미터 파싱
-    const market = marketParam as 'CRYPTO' | 'KRX' | 'US' | null;
+    const market = normalizeInputMarket(marketParam);
     const minConfidence = minConfidenceParam ? parseFloat(minConfidenceParam) : 0;
 
     // Validate market
-    if (market && !['CRYPTO', 'KRX', 'US'].includes(market)) {
-      return NextResponse.json({ error: { message: 'Invalid market parameter' } }, { status: 400 });
+    if (marketParam && !market) {
+      return NextResponse.json(
+        { error: { message: 'Invalid market parameter (CRYPTO | KR | US)' } },
+        { status: 400 },
+      );
     }
 
     // Validate minConfidence
@@ -34,12 +61,17 @@ export async function GET(req: Request) {
 
     // DB 조회
     const signals = await getUnconsumedSignals({
-      market: market ?? undefined,
+      market: toDbMarket(market),
       minConfidence: minConfidence > 0 ? minConfidence : undefined,
     });
 
+    const normalizedSignals = signals.map((signal) => ({
+      ...signal,
+      market: toApiMarket(signal.market),
+    }));
+
     // 최대 50개로 제한
-    const limited = signals.slice(0, 50);
+    const limited = normalizedSignals.slice(0, 50);
 
     // 평균 신뢰도 계산
     const avgConfidence =

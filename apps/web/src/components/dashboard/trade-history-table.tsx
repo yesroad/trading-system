@@ -4,15 +4,24 @@ import * as React from 'react';
 import { useTradeHistoryQuery } from '@/queries/trade-history';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
 import { formatLocalDateTime, formatCurrency, formatNumber, sideTone } from './format';
+import type { MarketCode } from '@/types/api/snapshot';
 
-const PAGE_SIZE = 10;
+const MARKET_LABEL: Record<MarketCode, string> = {
+  CRYPTO: '코인',
+  KR: '국장',
+  US: '미장',
+};
 
-export const TradeHistoryTable = React.memo(function TradeHistoryTable() {
-  const [page, setPage] = React.useState(1);
+type TradeHistoryTableProps = {
+  market: MarketCode;
+};
 
+export const TradeHistoryTable = React.memo(function TradeHistoryTable({
+  market,
+}: TradeHistoryTableProps) {
   const { data, isLoading, isError } = useTradeHistoryQuery({
+    market,
     refetchInterval: 20_000,
   });
 
@@ -42,7 +51,7 @@ export const TradeHistoryTable = React.memo(function TradeHistoryTable() {
     return (
       <Card>
         <CardHeader>
-          <CardTitle>거래 히스토리</CardTitle>
+          <CardTitle>{MARKET_LABEL[market]} 거래 히스토리</CardTitle>
         </CardHeader>
         <CardContent className="p-8 text-center text-sm text-slate-500">
           거래 내역이 없습니다.
@@ -50,28 +59,15 @@ export const TradeHistoryTable = React.memo(function TradeHistoryTable() {
       </Card>
     );
   }
-
-  // 페이징 계산
-  const totalPages = Math.ceil(trades.length / PAGE_SIZE);
-  const startIndex = (page - 1) * PAGE_SIZE;
-  const endIndex = startIndex + PAGE_SIZE;
-  const paginatedTrades = trades.slice(startIndex, endIndex);
-
-  const handlePrevPage = () => {
-    setPage((p) => Math.max(1, p - 1));
-  };
-
-  const handleNextPage = () => {
-    setPage((p) => Math.min(totalPages, p + 1));
-  };
+  const displayTrades = trades.slice(0, 12);
 
   return (
     <Card>
       <CardHeader>
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <CardTitle>거래 히스토리</CardTitle>
+          <CardTitle>{MARKET_LABEL[market]} 거래 히스토리</CardTitle>
           <Badge variant="secondary" className="bg-slate-100 text-slate-700">
-            총 {trades.length}건
+            최근 {displayTrades.length}건
           </Badge>
         </div>
       </CardHeader>
@@ -91,11 +87,9 @@ export const TradeHistoryTable = React.memo(function TradeHistoryTable() {
               </tr>
             </thead>
             <tbody>
-              {paginatedTrades.map((trade) => (
+              {displayTrades.map((trade) => (
                 <tr key={trade.id} className="border-b border-slate-100">
-                  <td className="py-3 text-slate-600">
-                    {formatLocalDateTime(trade.created_at)}
-                  </td>
+                  <td className="py-3 text-slate-600">{formatLocalDateTime(trade.created_at)}</td>
                   <td className="py-3 font-semibold text-slate-900">{trade.symbol}</td>
                   <td className="py-3 text-slate-600">{trade.broker}</td>
                   <td className="py-3">
@@ -112,9 +106,9 @@ export const TradeHistoryTable = React.memo(function TradeHistoryTable() {
                   <td className="py-3">
                     <span
                       className={`text-xs ${
-                        trade.status === 'filled'
+                        trade.status.toLowerCase() === 'filled'
                           ? 'text-emerald-700'
-                          : trade.status === 'failed'
+                          : trade.status.toLowerCase() === 'failed'
                             ? 'text-rose-700'
                             : 'text-slate-600'
                       }`}
@@ -127,31 +121,6 @@ export const TradeHistoryTable = React.memo(function TradeHistoryTable() {
             </tbody>
           </table>
         </div>
-
-        {/* 페이징 컨트롤 */}
-        {totalPages > 1 && (
-          <div className="mt-4 flex items-center justify-center gap-2">
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={handlePrevPage}
-              disabled={page === 1}
-            >
-              이전
-            </Button>
-            <span className="text-sm text-slate-600">
-              {page} / {totalPages}
-            </span>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={handleNextPage}
-              disabled={page >= totalPages}
-            >
-              다음
-            </Button>
-          </div>
-        )}
       </CardContent>
     </Card>
   );

@@ -5,16 +5,13 @@ import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent } from '@/components/ui/card';
 import { useSnapshotQuery } from '@/queries/snapshot';
-import { MarketSummaryGrid } from './market-summary-grid';
 import { MarketTabs } from './market-tabs';
-import { PerformancePanel } from './performance-panel';
 import { TradingSignalsPanel } from './trading-signals-panel';
 import { RiskAlertsWidget } from './risk-alerts-widget';
 import { TradeHistoryTable } from './trade-history-table';
 import { SymbolAccordionList } from './symbol-accordion-list';
-import { formatCurrency, toPercentString } from './format';
+import { formatCurrency, formatLocalDateTime, toPercentString } from './format';
 import { ROUTE_TO_MARKET, type DashboardRouteKey } from './types';
-import type { SnapshotPerformance } from '@/types/api/snapshot';
 
 function parsePositiveInt(raw: string | null, fallback: number): number {
   const value = Number(raw);
@@ -22,17 +19,11 @@ function parsePositiveInt(raw: string | null, fallback: number): number {
   return value;
 }
 
-function parsePerformancePeriod(raw: string | null): keyof SnapshotPerformance {
-  if (raw === 'DAILY' || raw === 'WEEKLY' || raw === 'MONTHLY' || raw === 'ALL') return raw;
-  return 'DAILY';
-}
-
 export function DashboardShell({ routeKey }: { routeKey: DashboardRouteKey }) {
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
 
-  const period = parsePerformancePeriod(searchParams.get('period'));
   const page = parsePositiveInt(searchParams.get('page'), 1);
   const openIdParam = searchParams.get('open');
   const openId = openIdParam ? String(openIdParam) : null;
@@ -53,17 +44,6 @@ export function DashboardShell({ routeKey }: { routeKey: DashboardRouteKey }) {
       router.replace(query ? `${pathname}?${query}` : pathname, { scroll: false });
     },
     [pathname, router, searchParams],
-  );
-
-  const handlePerformancePeriodChange = React.useCallback(
-    (next: keyof SnapshotPerformance) => {
-      updateSearch({
-        period: next === 'DAILY' ? null : next,
-        page: null,
-        open: null,
-      });
-    },
-    [updateSearch],
   );
 
   const handlePageChange = React.useCallback(
@@ -109,84 +89,68 @@ export function DashboardShell({ routeKey }: { routeKey: DashboardRouteKey }) {
 
   const snapshot = snapshotQuery.data;
   const marketSummary = snapshot.byMarket[market];
+  const health = snapshot.marketHealth[market];
   const marketPositions = snapshot.positions.filter((item) => item.market === market);
+  const healthTone =
+    health.displayStatus === 'MARKET'
+      ? 'bg-emerald-100 text-emerald-700'
+      : health.displayStatus === 'SKIPPED'
+        ? 'bg-slate-100 text-slate-700'
+        : 'bg-rose-100 text-rose-700';
 
   return (
     <div className="space-y-4">
-      <MarketSummaryGrid snapshot={snapshot} />
-      <PerformancePanel
-        period={period}
-        onChange={handlePerformancePeriodChange}
-        performance={snapshot.performance}
-      />
-
-      {/* 리스크 알림 위젯 */}
-      <RiskAlertsWidget />
-
-      {/* AI 매매 신호 패널 */}
-      <TradingSignalsPanel />
-
       <Card>
         <CardContent className="p-4">
           <MarketTabs active={routeKey} />
-          <div className="mt-3 grid gap-2 text-xs text-slate-600 md:grid-cols-6">
-            <p>
-              총 자산:{' '}
-              <span className="font-semibold text-slate-900">
-                {formatCurrency(snapshot.total.asset)}
-              </span>
-            </p>
-            <p>
-              시장 자산:{' '}
-              <span className="font-semibold text-slate-900">
+          <div className="mt-4 grid gap-3 text-xs text-slate-600 md:grid-cols-5">
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+              <p className="text-slate-500">시장 자산</p>
+              <p className="text-sm font-semibold text-slate-900">
                 {formatCurrency(marketSummary.asset)}
-              </span>
-            </p>
-            <p>
-              총 잔고:{' '}
-              <span className="font-semibold text-slate-900">
-                {formatCurrency(snapshot.total.cash)}
-              </span>
-            </p>
-            <p>
-              시장 잔고:{' '}
-              <span className="font-semibold text-slate-900">
+              </p>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+              <p className="text-slate-500">시장 잔고</p>
+              <p className="text-sm font-semibold text-slate-900">
                 {formatCurrency(marketSummary.cash)}
-              </span>
-            </p>
-            <p>
-              총 손익:{' '}
-              <span className="font-semibold text-slate-900">
-                {formatCurrency(snapshot.total.pnl)}
-              </span>
-            </p>
-            <p>
-              총 수익률:{' '}
-              <span className="font-semibold text-slate-900">
-                {toPercentString(snapshot.total.pnlRatePct)}
-              </span>
-            </p>
+              </p>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+              <p className="text-slate-500">시장 손익</p>
+              <p className="text-sm font-semibold text-slate-900">
+                {formatCurrency(marketSummary.pnl)}
+              </p>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+              <p className="text-slate-500">시장 수익률</p>
+              <p className="text-sm font-semibold text-slate-900">
+                {toPercentString(marketSummary.pnlRatePct)}
+              </p>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+              <p className="text-slate-500">포지션 수</p>
+              <p className="text-sm font-semibold text-slate-900">
+                {marketSummary.positionCount}개
+              </p>
+            </div>
           </div>
 
-          <div className="mt-3 grid gap-2 text-xs md:grid-cols-3">
-            <div className="rounded-xl bg-slate-50 p-3 text-slate-700">
-              <Badge variant="secondary" className="bg-slate-100 text-slate-700">
-                포지션 {marketSummary.positionCount}
-              </Badge>
-            </div>
-            <div className="rounded-xl bg-emerald-50 p-3 text-emerald-700">
-              <Badge variant="secondary" className="bg-emerald-100 text-emerald-700">
-                미실현 {formatCurrency(marketSummary.unrealizedPnl)}
-              </Badge>
-            </div>
-            <div className="rounded-xl bg-blue-50 p-3 text-blue-700">
-              <Badge variant="secondary" className="bg-blue-100 text-blue-700">
-                시장 비중 {toPercentString(marketSummary.weightPct)}
-              </Badge>
-            </div>
+          <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-slate-600">
+            <Badge variant="secondary" className={healthTone}>
+              수집 상태: {health.displayStatus}
+            </Badge>
+            <Badge variant="secondary" className="bg-slate-100 text-slate-700">
+              서비스: {health.service}
+            </Badge>
+            <span>최근 갱신: {formatLocalDateTime(snapshot.meta.generatedAtUtc)}</span>
+            <span>전체 자산: {formatCurrency(snapshot.total.asset)}</span>
           </div>
         </CardContent>
       </Card>
+
+      <RiskAlertsWidget market={market} />
+      <TradingSignalsPanel market={market} />
 
       <SymbolAccordionList
         items={marketPositions}
@@ -196,8 +160,7 @@ export function DashboardShell({ routeKey }: { routeKey: DashboardRouteKey }) {
         onOpenChange={handleOpenChange}
       />
 
-      {/* 거래 히스토리 테이블 */}
-      <TradeHistoryTable />
+      <TradeHistoryTable market={market} />
     </div>
   );
 }

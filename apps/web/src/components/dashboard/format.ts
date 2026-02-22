@@ -83,7 +83,5 @@ export function severityTone(severity: 'low' | 'medium' | 'high' | 'critical'): 
 }
 
 export function sideTone(side: 'BUY' | 'SELL'): string {
-  return side === 'BUY'
-    ? 'bg-emerald-100 text-emerald-700'
-    : 'bg-rose-100 text-rose-700';
+  return side === 'BUY' ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700';
 }

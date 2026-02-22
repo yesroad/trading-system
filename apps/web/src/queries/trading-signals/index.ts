@@ -2,11 +2,13 @@ import { useQuery } from '@tanstack/react-query';
 import tradingSignalsService from '@/services/api/trading-signals';
 import tradingSignalsKeys from './queryKeys';
 
-export function useTradingSignalsQuery(options: {
-  market?: 'CRYPTO' | 'KR' | 'US';
-  minConfidence?: number;
-  refetchInterval?: number | false;
-} = {}) {
+export function useTradingSignalsQuery(
+  options: {
+    market?: 'CRYPTO' | 'KR' | 'US';
+    minConfidence?: number;
+    refetchInterval?: number | false;
+  } = {},
+) {
   const { market, minConfidence = 0.5, refetchInterval = 10_000 } = options;
 
   return useQuery({

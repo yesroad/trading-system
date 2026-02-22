@@ -25,7 +25,8 @@ export const MarketSummaryGrid = React.memo(function MarketSummaryGrid({
     if (normalized === 'SKIPPED') return '스킵';
     if (normalized === 'FAILED') return '오류';
     if (normalized === 'UNKNOWN') return '초기화 중';
-    if (normalized === 'DISABLED' || normalized === 'STOPPED' || normalized === 'STOP') return '중지';
+    if (normalized === 'DISABLED' || normalized === 'STOPPED' || normalized === 'STOP')
+      return '중지';
     return normalized;
   };
 
@@ -47,8 +48,8 @@ export const MarketSummaryGrid = React.memo(function MarketSummaryGrid({
                       health.displayStatus === 'STOP'
                         ? 'bg-slate-200 text-slate-700'
                         : health.healthy
-                        ? 'bg-emerald-100 text-emerald-700'
-                        : 'bg-rose-100 text-rose-700'
+                          ? 'bg-emerald-100 text-emerald-700'
+                          : 'bg-rose-100 text-rose-700'
                     }
                   >
                     {statusText(health.displayStatus)}
@@ -66,9 +67,7 @@ export const MarketSummaryGrid = React.memo(function MarketSummaryGrid({
                 <p>
                   워커 상태: {workerStateText(health.state)} ({health.reason})
                 </p>
-                <p>
-                  마지막 이벤트: {formatLocalDateTime(health.lastEventAtUtc)}
-                </p>
+                <p>마지막 이벤트: {formatLocalDateTime(health.lastEventAtUtc)}</p>
               </div>
               <div className="mt-3 flex items-center gap-2 text-xs">
                 <Badge variant="secondary" className="bg-slate-100 text-slate-700">

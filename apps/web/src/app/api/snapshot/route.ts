@@ -28,15 +28,15 @@ type DbPositionRow = {
 
 type DbTradeExecutionRow = {
   broker: string | null;
+  market: string | null;
   symbol: string | null;
   side: string | null;
   status: string | null;
-  quantity: number | string | null;
+  qty: number | string | null;
   price: number | string | null;
-  executed_qty: number | string | null;
-  executed_price: number | string | null;
   metadata: unknown;
   created_at: string | null;
+  executed_at: string | null;
 };
 
 type DbDailyStatsRow = {
@@ -175,6 +175,9 @@ function parseMarketFromExecution(row: DbTradeExecutionRow): MarketCode | null {
     row.metadata && typeof row.metadata === 'object'
       ? (row.metadata as Record<string, unknown>)
       : null;
+  const directFromColumn = normalizeMarket(row.market);
+  if (directFromColumn) return directFromColumn;
+
   const metadataMarket = typeof metadata?.market === 'string' ? metadata.market : null;
   const direct = normalizeMarket(metadataMarket);
   if (direct) return direct;
@@ -188,8 +191,11 @@ function parseMarketFromExecution(row: DbTradeExecutionRow): MarketCode | null {
 }
 
 function isFilledExecution(row: DbTradeExecutionRow): boolean {
-  const executedQty = asBigOrZero(row.executed_qty);
-  if (executedQty.gt(0)) return true;
+  const metadata =
+    row.metadata && typeof row.metadata === 'object'
+      ? (row.metadata as Record<string, unknown>)
+      : null;
+  if (metadata?.dryRun === true) return false;
 
   const status = normalizeSymbol(row.status);
   if (!status) return false;
@@ -646,10 +652,8 @@ export async function GET(req: Request) {
     const [positionsRes, tradeExecutionsRes, dailyRes, workerRows] = await Promise.all([
       client.from('positions').select('broker,market,symbol,qty,avg_price,updated_at').gt('qty', 0),
       client
-        .from('trade_executions')
-        .select(
-          'broker,symbol,side,status,quantity,price,executed_qty,executed_price,metadata,created_at',
-        )
+        .from('trades')
+        .select('broker,market,symbol,side,status,qty,price,metadata,created_at,executed_at')
         .order('created_at', { ascending: true })
         .limit(5000),
       client
@@ -664,7 +668,7 @@ export async function GET(req: Request) {
 
     if (positionsRes.error) throw new Error(`positions 조회 실패: ${positionsRes.error.message}`);
     if (tradeExecutionsRes.error) {
-      throw new Error(`trade_executions 조회 실패: ${tradeExecutionsRes.error.message}`);
+      throw new Error(`trades 조회 실패: ${tradeExecutionsRes.error.message}`);
     }
     if (dailyRes.error) throw new Error(`daily_trading_stats 조회 실패: ${dailyRes.error.message}`);
 
@@ -708,12 +712,8 @@ export async function GET(req: Request) {
       const broker = normalizeSymbol(row.broker) || 'UNKNOWN';
       if (!market || !side || !symbol) return;
 
-      const qty = asBigOrZero(row.executed_qty).gt(0)
-        ? asBigOrZero(row.executed_qty)
-        : asBigOrZero(row.quantity);
-      const price = asBigOrZero(row.executed_price).gt(0)
-        ? asBigOrZero(row.executed_price)
-        : asBigOrZero(row.price);
+      const qty = asBigOrZero(row.qty);
+      const price = asBigOrZero(row.price);
       if (qty.lte(0) || price.lte(0)) return;
 
       const key = buildPositionKey(broker, market, symbol);
