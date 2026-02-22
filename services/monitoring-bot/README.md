@@ -81,3 +81,5 @@ yarn lint
   - `TRADE_FAILED`, `TRADE_EXECUTION_ERROR`
   - `CIRCUIT_BREAKER`, `LIQUIDATION`
 - 그 외 이벤트는 미전송 처리 후 상태 정리
+- `LIQUIDATION` 이벤트는 동일 실패 조합(시장 + failedSymbols/메시지)을
+  `ALERT_COOLDOWN_MIN` 동안 재전송하지 않는다(중복 알림 억제).

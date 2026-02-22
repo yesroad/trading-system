@@ -226,4 +226,22 @@ describe('liquidateAllUpbitPositions', () => {
     expect(notifyArgs?.[0]).toContain('청산 완료');
     expect(notifyArgs?.[0]).not.toContain('청산 실패');
   });
+
+  it('비조치성 오류(마켓 미지원)도 실패 알림 없이 스킵 처리한다', async () => {
+    deps = makeDeps({
+      placeMarketSell: vi.fn().mockResolvedValue({
+        success: false,
+        message: 'Upbit 주문 실패(400): 다음 마켓에 없는 종목입니다: KRW-APENFT',
+      }),
+      sleep: vi.fn().mockResolvedValue(undefined),
+    });
+
+    const result = await liquidateAllUpbitPositions(deps, { dryRun: false });
+
+    expect(result.failed).toBe(0);
+    expect(result.skipped).toBe(2);
+    const notifyArgs = vi.mocked(deps.notify).mock.calls.at(-1);
+    expect(notifyArgs?.[0]).toContain('청산 완료');
+    expect(notifyArgs?.[0]).not.toContain('청산 실패');
+  });
 });
