@@ -3,7 +3,7 @@
  */
 
 import { TokenManager, TokenCooldownError, KisTokenError } from '@workspace/kis-auth';
-import type { Nullable } from '@workspace/shared-utils';
+import { envNumber, sleep, type Nullable } from '@workspace/shared-utils';
 import Big from 'big.js';
 import { DateTime } from 'luxon';
 import {
@@ -64,6 +64,8 @@ type CachedSnapshot = {
 const BALANCE_CACHE_MS = 60_000;
 const KIS_NO_DATA_MSG_CD = '70070000';
 const US_EXCHANGE_CODES = ['NASD', 'NYSE', 'AMEX'] as const;
+const exchangeIntervalMs = envNumber('YF_KIS_EXCHANGE_INTERVAL_MS', 450) ?? 450;
+const BALANCE_EXCHANGE_INTERVAL_MS = Math.max(0, Math.floor(exchangeIntervalMs));
 
 let cachedSnapshot: Nullable<CachedSnapshot> = null;
 let cachedBalance: Nullable<{ value: number; fetchedAt: number }> = null;
@@ -211,35 +213,40 @@ export async function fetchOverseasAccountSnapshot(): Promise<KisOverseasAccount
     let failedCount = 0;
     let noDataCount = 0;
 
-    for (const exchangeCode of US_EXCHANGE_CODES) {
+    for (let index = 0; index < US_EXCHANGE_CODES.length; index += 1) {
+      const exchangeCode = US_EXCHANGE_CODES[index];
       const result = await requestOverseasBalance({ token, trId, exchangeCode });
       if (result.failed) {
         failedCount += 1;
-        continue;
+      } else {
+        if (result.noData) noDataCount += 1;
+        if (result.response) {
+          const parsedCash = parseCashAmount(result.response.output2);
+          if (parsedCash) {
+            cashUsd = cashUsd === null || parsedCash.gt(cashUsd) ? parsedCash : cashUsd;
+          }
+
+          const rows = Array.isArray(result.response.output1) ? result.response.output1 : [];
+          for (const row of rows) {
+            const symbol = row.pdno?.trim().toUpperCase() ?? '';
+            if (!symbol) continue;
+
+            const qty = pickPositionQty(row);
+            if (qty.lte(0)) continue;
+
+            const avgPrice = pickAvgPrice(row);
+            mergePosition({
+              map: positionMap,
+              symbol,
+              qty,
+              avgPrice,
+            });
+          }
+        }
       }
-      if (result.noData) noDataCount += 1;
-      if (!result.response) continue;
 
-      const parsedCash = parseCashAmount(result.response.output2);
-      if (parsedCash) {
-        cashUsd = cashUsd === null || parsedCash.gt(cashUsd) ? parsedCash : cashUsd;
-      }
-
-      const rows = Array.isArray(result.response.output1) ? result.response.output1 : [];
-      for (const row of rows) {
-        const symbol = row.pdno?.trim().toUpperCase() ?? '';
-        if (!symbol) continue;
-
-        const qty = pickPositionQty(row);
-        if (qty.lte(0)) continue;
-
-        const avgPrice = pickAvgPrice(row);
-        mergePosition({
-          map: positionMap,
-          symbol,
-          qty,
-          avgPrice,
-        });
+      if (index < US_EXCHANGE_CODES.length - 1 && BALANCE_EXCHANGE_INTERVAL_MS > 0) {
+        await sleep(BALANCE_EXCHANGE_INTERVAL_MS);
       }
     }
 
