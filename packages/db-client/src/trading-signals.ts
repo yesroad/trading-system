@@ -1,6 +1,11 @@
 import { getSupabase } from './client.js';
 import { nowIso } from '@workspace/shared-utils';
 import type { TradingSignal, InsertTradingSignalParams } from './types.js';
+import {
+  markAiAnalysisIdCompatible,
+  resolveAiAnalysisIdForInsert,
+  shouldRetryWithoutAiAnalysisId,
+} from './ai-analysis-id.js';
 
 export type TradingSignalType = 'BUY' | 'SELL' | 'HOLD';
 
@@ -16,6 +21,8 @@ export type GetUnconsumedSignalsParams = {
  */
 export async function insertTradingSignal(params: InsertTradingSignalParams): Promise<string> {
   const supabase = getSupabase();
+  const aiAnalysisId = resolveAiAnalysisIdForInsert('trading_signals', params.ai_analysis_id);
+  let insertedWithAiAnalysisId = aiAnalysisId !== null;
 
   const payload = {
     symbol: params.symbol,
@@ -28,15 +35,37 @@ export async function insertTradingSignal(params: InsertTradingSignalParams): Pr
     confidence: params.confidence,
     reason: params.reason ?? null,
     indicators: params.indicators ?? null,
-    ai_analysis_id: params.ai_analysis_id ?? null,
+    ai_analysis_id: aiAnalysisId,
     created_at: nowIso(),
   };
 
-  const { data, error } = await supabase
+  let { data, error } = await supabase
     .from('trading_signals')
     .insert(payload)
     .select('id')
     .single();
+
+  if (
+    error &&
+    shouldRetryWithoutAiAnalysisId({
+      target: 'trading_signals',
+      aiAnalysisId: params.ai_analysis_id,
+      errorMessage: error.message,
+    })
+  ) {
+    insertedWithAiAnalysisId = false;
+    const retry = await supabase
+      .from('trading_signals')
+      .insert({
+        ...payload,
+        ai_analysis_id: null,
+      })
+      .select('id')
+      .single();
+
+    data = retry.data;
+    error = retry.error;
+  }
 
   if (error) {
     throw new Error(`Failed to insert trading signal: ${error.message}`);
@@ -44,6 +73,10 @@ export async function insertTradingSignal(params: InsertTradingSignalParams): Pr
 
   if (!data?.id) {
     throw new Error('Failed to get signal ID after insert');
+  }
+
+  if (insertedWithAiAnalysisId) {
+    markAiAnalysisIdCompatible('trading_signals');
   }
 
   return data.id;
