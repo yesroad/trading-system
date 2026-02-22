@@ -981,12 +981,21 @@ function buildSystemStatus(params: {
     return includesKeyword(payload, ['CIRCUIT', 'BREAKER']);
   });
 
+  const latestCircuitEventMs = toUtcMillis(latestCircuitEvent?.created_at ?? null);
+  const isRecentCircuitEvent =
+    latestCircuitEventMs !== null && latestCircuitEventMs >= now.minus({ hours: 6 }).toMillis();
   const circuitSeverity = normalizeSymbol(latestCircuitEvent?.severity);
-  let circuitState: SystemStatus['circuitBreaker']['state'] = latestCircuitEvent
-    ? circuitSeverity === 'CRITICAL' || circuitSeverity === 'HIGH'
-      ? 'TRIGGERED'
-      : 'ON'
-    : 'OFF';
+  const systemGuardReason = normalizeSymbol(params.systemGuardRow?.reason);
+  const isGuardDisabledByCircuit =
+    params.systemGuardRow?.trading_enabled === false &&
+    includesKeyword(systemGuardReason, ['CIRCUIT', 'BREAKER']);
+
+  let circuitState: SystemStatus['circuitBreaker']['state'] =
+    latestCircuitEvent && isRecentCircuitEvent
+      ? circuitSeverity === 'CRITICAL' || circuitSeverity === 'HIGH'
+        ? 'TRIGGERED'
+        : 'ON'
+      : 'OFF';
 
   const latestDbSyncEvent = params.riskRows.find((row) => {
     const payload = [
@@ -1052,6 +1061,9 @@ function buildSystemStatus(params: {
   if (circuitState === 'OFF' && cooldownRemainingSec > 0) {
     circuitState = 'ON';
   }
+  if (circuitState === 'OFF' && isGuardDisabledByCircuit) {
+    circuitState = 'TRIGGERED';
+  }
 
   const lastDataCollectedAtUtc = latestIso(
     MARKET_CODES.map((market) => params.marketHealth[market].lastEventAtUtc),
@@ -1082,6 +1094,17 @@ function buildSystemStatus(params: {
 
   const memoryUsageMb = toNullableNumber(params.runtimeMetric?.memory_mb ?? null);
 
+  let circuitReason: string | null = null;
+  if (circuitState !== 'OFF') {
+    if (latestCircuitEvent && isRecentCircuitEvent) {
+      circuitReason = latestCircuitEvent.violation_type ?? latestCircuitEvent.event_type ?? null;
+    } else if (isGuardDisabledByCircuit) {
+      circuitReason = params.systemGuardRow?.reason ?? 'circuit_breaker';
+    } else if (cooldownRemainingSec > 0) {
+      circuitReason = 'cooldown_active';
+    }
+  }
+
   return {
     systemState,
     tradingMode,
@@ -1097,9 +1120,7 @@ function buildSystemStatus(params: {
     },
     circuitBreaker: {
       state: circuitState,
-      reason: latestCircuitEvent
-        ? (latestCircuitEvent.violation_type ?? latestCircuitEvent.event_type ?? 'risk_events')
-        : null,
+      reason: circuitReason,
       triggeredAtUtc: latestCircuitEvent?.created_at ?? null,
       cooldownUntilUtc,
       cooldownRemainingSec,

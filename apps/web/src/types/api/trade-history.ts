@@ -28,6 +28,7 @@ export interface TradeExecutionDTO {
   trade_status: TradeStatus;
   reject_reason: RejectReason | null;
   error_summary: string | null;
+  decision_reason: string | null;
   risk_decision_summary: string | null;
   quantity: number;
   price: number;

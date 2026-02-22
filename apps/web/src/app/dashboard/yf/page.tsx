@@ -1,5 +1,5 @@
-import { DashboardShell } from '@/components/dashboard/dashboard-shell';
+import { DashboardClientShell } from '@/components/dashboard/dashboard-client-shell';
 
 export default function YfDashboardPage() {
-  return <DashboardShell routeKey="yf" />;
+  return <DashboardClientShell routeKey="yf" />;
 }
