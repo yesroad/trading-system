@@ -238,6 +238,16 @@ function isAboveMinQty(qty: Big, minQty: number): boolean {
   }
 }
 
+function isNonActionableLiquidationError(message: string | undefined): boolean {
+  if (!message) return false;
+
+  return (
+    message.includes('주문 가능한 최소금액은 5000KRW') ||
+    message.includes('다음 마켓에 없는 종목') ||
+    message.includes('주문 가능한 금액(')
+  );
+}
+
 /**
  * Upbit 전체 포지션 청산
  *
@@ -358,8 +368,17 @@ export async function liquidateAllUpbitPositions(
       successCount++;
       logger.info('청산 성공', { symbol, orderId, qty: qtyStr });
     } else {
-      failedCount++;
-      logger.error('청산 최종 실패', { symbol, attempts: attempt, error: lastError });
+      if (isNonActionableLiquidationError(lastError)) {
+        skippedCount++;
+        logger.warn('청산 비대상 처리', {
+          symbol,
+          attempts: attempt,
+          error: lastError,
+        });
+      } else {
+        failedCount++;
+        logger.error('청산 최종 실패', { symbol, attempts: attempt, error: lastError });
+      }
     }
   }
 
@@ -373,7 +392,9 @@ export async function liquidateAllUpbitPositions(
   };
 
   // 4. 청산 결과 알림
-  const failedSymbols = results.filter((r) => !r.success).map((r) => r.symbol);
+  const failedSymbols = results
+    .filter((r) => !r.success && !isNonActionableLiquidationError(r.error))
+    .map((r) => r.symbol);
 
   if (failedSymbols.length > 0) {
     await deps.notify(`청산 실패: ${failedSymbols.join(', ')}`, {

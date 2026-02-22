@@ -13,6 +13,8 @@ import { loadSymbolUniverse } from './symbolUniverse.js';
 import { selectAutoCandidates } from './autoCandidates.js';
 import type { UpbitTicker } from './types/upbit.js';
 
+const ANCHOR_MARKETS = ['KRW-BTC', 'KRW-ETH'] as const;
+
 function pickLaterIso(a: string | null, b: string | null): string | null {
   if (!a) return b;
   if (!b) return a;
@@ -30,6 +32,37 @@ function timeframeToMinuteUnit(tf: string): number {
   if (!Number.isFinite(unit) || unit <= 0)
     throw new Error(`UPBIT_TIMEFRAME 값이 잘못되었습니다: ${tf}`);
   return unit;
+}
+
+function normalizeCryptoSymbol(raw: string): { market: string; symbol: string } | null {
+  const normalized = raw.trim().toUpperCase();
+  if (normalized.length === 0) return null;
+
+  if (normalized.startsWith('KRW-')) {
+    const symbol = normalized.slice(4);
+    if (symbol.length === 0) return null;
+    return { market: normalized, symbol };
+  }
+
+  return { market: `KRW-${normalized}`, symbol: normalized };
+}
+
+function tryAddSelection(params: {
+  rawSymbol: string;
+  topN: number;
+  selectedSymbols: Set<string>;
+  selectedMarkets: string[];
+  tickerMap: Map<string, UpbitTicker>;
+}): boolean {
+  const normalized = normalizeCryptoSymbol(params.rawSymbol);
+  if (!normalized) return false;
+  if (params.selectedSymbols.size >= params.topN) return false;
+  if (params.selectedSymbols.has(normalized.symbol)) return false;
+  if (!params.tickerMap.has(normalized.symbol)) return false;
+
+  params.selectedSymbols.add(normalized.symbol);
+  params.selectedMarkets.push(normalized.market);
+  return true;
 }
 
 async function mainLoop(): Promise<void> {
@@ -111,27 +144,39 @@ async function mainLoop(): Promise<void> {
         const selectedSymbols = new Set<string>();
         const selectedMarkets: string[] = [];
 
+        // 우선순위 0: 앵커 코인(BTC/ETH) 고정 포함
+        for (const anchorMarket of ANCHOR_MARKETS) {
+          tryAddSelection({
+            rawSymbol: anchorMarket,
+            topN,
+            selectedSymbols,
+            selectedMarkets,
+            tickerMap,
+          });
+        }
+
         // 우선순위 1: 보유 코인
         for (const symbol of positionSymbols) {
           if (selectedSymbols.size >= topN) break;
-
-          const ticker = tickerMap.get(symbol);
-          if (!ticker) continue;
-
-          selectedSymbols.add(symbol);
-          selectedMarkets.push(`KRW-${symbol}`);
+          tryAddSelection({
+            rawSymbol: symbol,
+            topN,
+            selectedSymbols,
+            selectedMarkets,
+            tickerMap,
+          });
         }
 
         // 우선순위 2: DB 등록 코인 (보유 코인 제외)
         for (const symbol of universeSymbols) {
           if (selectedSymbols.size >= topN) break;
-          if (selectedSymbols.has(symbol)) continue; // 이미 선정됨
-
-          const ticker = tickerMap.get(symbol);
-          if (!ticker) continue;
-
-          selectedSymbols.add(symbol);
-          selectedMarkets.push(`KRW-${symbol}`);
+          tryAddSelection({
+            rawSymbol: symbol,
+            topN,
+            selectedSymbols,
+            selectedMarkets,
+            tickerMap,
+          });
         }
 
         // 우선순위 3: 자동 후보 (거래대금 상위, 이미 선정된 코인 제외)
@@ -152,16 +197,27 @@ async function mainLoop(): Promise<void> {
         topMarkets = selectedMarkets;
 
         // 실제 선정된 개수 계산
-        const positionCount = Array.from(selectedSymbols).filter((s) =>
-          positionSymbols.has(s),
+        const positionCount = Array.from(selectedSymbols).filter(
+          (s) => positionSymbols.has(s) || positionSymbols.has(`KRW-${s}`),
         ).length;
         const universeCount = Array.from(selectedSymbols).filter(
-          (s) => !positionSymbols.has(s) && universeSymbols.has(s),
+          (s) =>
+            !positionSymbols.has(s) &&
+            !positionSymbols.has(`KRW-${s}`) &&
+            (universeSymbols.has(s) || universeSymbols.has(`KRW-${s}`)),
         ).length;
         const autoCount = selectedSymbols.size - positionCount - universeCount;
+        const anchorInclusion = ANCHOR_MARKETS.map(
+          (market) => `${market}=${topMarkets.includes(market) ? 'Y' : 'N'}`,
+        ).join(', ');
+        const previewMarkets = topMarkets.slice(0, 10).join(', ');
 
         console.log(
           `[업비트 수집기] 수집 대상 ${topMarkets.length}개 선정 (보유 ${positionCount} + DB ${universeCount} + 자동 ${autoCount})`,
+        );
+        console.log(`[업비트 수집기] 앵커 포함 여부: ${anchorInclusion}`);
+        console.log(
+          `[업비트 수집기] 수집 대상 미리보기: ${previewMarkets}${topMarkets.length > 10 ? ' ...' : ''}`,
         );
       }
 

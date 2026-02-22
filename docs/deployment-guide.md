@@ -196,6 +196,9 @@ pm2 logs trade-executor    # 신호 감지 로그
 pm2 logs portfolio-signal  # 신호 생성 결과
 pm2 logs monitoring-daily-report # 데일리 리포트 전송 로그
 
+# 앵커 심볼 포함 여부 빠른 확인
+pm2 logs upbit-collector --lines 300 --nostream | grep -E "앵커 포함 여부|수집 대상 미리보기|KRW-BTC|KRW-ETH"
+
 # AI 기반 신호도 사용할 경우
 pm2 logs ai-analyzer
 
@@ -214,6 +217,8 @@ node dist/cli.js portfolio-signal \
 
 - `portfolio-signal` 코인 심볼 기본값: `KRW-BTC,KRW-ETH,KRW-XRP,KRW-SOL,KRW-ADA`
 - `upbit-collector` 수집 대상 선정은 KRW 잔고와 무관하게 수행 (신호용 캔들 신선도 보장)
+- `upbit-collector`는 `KRW-BTC`, `KRW-ETH`를 앵커 심볼로 우선 포함하고 로그로 포함 여부를 출력
+- `upbit-collector`는 `BTC`/`KRW-BTC` 혼용 심볼을 정규화해 동일 종목으로 처리
 - 심볼 MA 필터는 코인만 `MA20`으로 완화 적용
 - `ai-analyzer`는 `ai_analysis_results.id`가 UUID 형식이 아닐 때 신호 연동 ID를 자동 생략해 UUID 타입 충돌을 방지
 - `db-client`는 `ai_analysis_id` 타입 불일치 감지 시 자동으로 `null` 저장으로 전환해 신호 저장 중단을 방지

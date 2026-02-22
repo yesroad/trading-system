@@ -11,6 +11,7 @@ import {
 import { EXECUTE_MARKETS, type Market } from './config/markets.js';
 import { TRADING_CONFIG } from './config/trading.js';
 import { checkAllGuards } from './decision/guards.js';
+import { dedupeLatestSignalsByMarketSymbol } from './decision/signal-dedupe.js';
 import { enqueueNotificationEvent } from './db/notifications.js';
 import { KISClient } from './brokers/kis/client.js';
 import { UpbitClient } from './brokers/upbit/client.js';
@@ -218,33 +219,23 @@ async function runMarketLoop(market: Market): Promise<void> {
     });
 
     // 동일 심볼의 오래된 신호는 최신 신호에 의해 대체 처리
-    const latestSignals: typeof signals = [];
-    const seenSymbolKeys = new Set<string>();
-    let supersededSignals = 0;
+    const { latestSignals, supersededSignals } = dedupeLatestSignalsByMarketSymbol(signals);
 
-    for (const signal of latestSignals) {
-      const symbolKey = `${signal.market}:${signal.symbol}`;
-      if (seenSymbolKeys.has(symbolKey)) {
-        supersededSignals++;
-        logSignalDropped({
-          market,
-          reason: 'SUPERSEDED_SIGNAL',
-          signalId: signal.id,
-          symbol: signal.symbol,
-          detail: '동일 심볼 최신 신호가 이미 존재',
-        });
-        await markSignalConsumed(signal.id);
-        continue;
-      }
-
-      seenSymbolKeys.add(symbolKey);
-      latestSignals.push(signal);
+    for (const supersededSignal of supersededSignals) {
+      logSignalDropped({
+        market,
+        reason: 'SUPERSEDED_SIGNAL',
+        signalId: supersededSignal.id,
+        symbol: supersededSignal.symbol,
+        detail: '동일 심볼 최신 신호가 이미 존재',
+      });
+      await markSignalConsumed(supersededSignal.id);
     }
 
-    if (supersededSignals > 0) {
+    if (supersededSignals.length > 0) {
       logger.info('동일 심볼 구버전 신호 정리 완료', {
         market,
-        supersededSignals,
+        supersededSignals: supersededSignals.length,
         remainingSignals: latestSignals.length,
       });
     }
@@ -256,7 +247,7 @@ async function runMarketLoop(market: Market): Promise<void> {
     let rejectedCount = 0;
     let errorCount = 0;
 
-    for (const signal of signals) {
+    for (const signal of latestSignals) {
       try {
         if (signal.signal_type !== 'BUY' && signal.signal_type !== 'SELL') {
           logSignalDropped({
