@@ -4,8 +4,10 @@ import type { MarketMode } from '../config/schedule.js';
 import type { AiLLMResult } from '../llm/resultSchema.js';
 import { generateSignalFromAIAnalysisWithDiagnostics } from '@workspace/trading-utils';
 import { logSignalGenerationFailure } from '@workspace/db-client';
+import { createLogger, serializeError } from '@workspace/shared-utils';
 
 type RiskLevel = 'LOW' | 'MEDIUM' | 'HIGH';
+const logger = createLogger('ai-analyzer:save-ai-results');
 
 /**
  * Market → Broker 매핑
@@ -76,7 +78,15 @@ export async function saveAiResults(
     .insert(rows)
     .select('id, symbol, decision, confidence, summary');
 
-  if (error) throw new Error(`AI 결과 저장 실패: ${error.message}`);
+  if (error) {
+    const serializedError = serializeError(error);
+    logger.error('AI 결과 저장 실패', {
+      market,
+      mode,
+      error: serializedError,
+    });
+    throw new Error(`AI 결과 저장 실패: ${serializedError.message}`);
+  }
 
   const high = rows.filter((x) => x.risk_level === 'HIGH').length;
   const mid = rows.filter((x) => x.risk_level === 'MEDIUM').length;
@@ -162,11 +172,22 @@ export async function saveAiResults(
               ...(failure?.failureMeta ?? {}),
             },
           }).catch((err) => {
-            console.error(`[Signal] 실패 추적 기록 오류`, err);
+            logger.error('신호 생성 실패 추적 기록 오류', {
+              symbol,
+              market,
+              aiAnalysisId: String(aiAnalysisId),
+              error: serializeError(err),
+            });
           });
         }
       } catch (error) {
-        console.error(`[Signal] 신호 생성 실패 | symbol=${symbol}`, error);
+        const serializedError = serializeError(error);
+        logger.error('신호 생성 중 예외 발생', {
+          symbol,
+          market,
+          aiAnalysisId: String(aiAnalysisId),
+          error: serializedError,
+        });
         skipCount++;
 
         // 예외 발생 - 추적 기록
@@ -174,14 +195,19 @@ export async function saveAiResults(
           aiAnalysisId: String(aiAnalysisId),
           symbol,
           market,
-          failureReason: error instanceof Error ? error.message : '알 수 없는 에러',
+          failureReason: `[SIGNAL_GENERATION_ERROR] ${serializedError.message}`,
           failureType: 'error',
           errorDetails: {
-            name: error instanceof Error ? error.name : 'UnknownError',
-            stack: error instanceof Error ? error.stack : undefined,
+            failureCode: 'SIGNAL_GENERATION_ERROR',
+            ...serializedError,
           },
         }).catch((err) => {
-          console.error(`[Signal] 실패 추적 기록 오류`, err);
+          logger.error('신호 생성 예외 추적 기록 오류', {
+            symbol,
+            market,
+            aiAnalysisId: String(aiAnalysisId),
+            error: serializeError(err),
+          });
         });
       }
     }
