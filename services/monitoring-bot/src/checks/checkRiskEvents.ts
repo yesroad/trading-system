@@ -1,8 +1,65 @@
 import { getSupabase } from '@workspace/db-client';
 import { nowIso, toIsoString } from '@workspace/shared-utils';
 import { DateTime } from 'luxon';
-import { toKstIso } from '../utils/time.js';
+import { toKstDisplay } from '../utils/time.js';
 import type { AlertEvent } from '../types/status.js';
+
+function asRecord(value: unknown): Record<string, unknown> {
+  if (typeof value === 'object' && value !== null) return value as Record<string, unknown>;
+  return {};
+}
+
+function toFiniteNumber(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string') {
+    const parsed = Number(value.trim());
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+function formatPercent(value: unknown): string {
+  const num = toFiniteNumber(value);
+  if (num === null) return '-';
+
+  const pct = Math.abs(num) <= 1 ? num * 100 : num;
+  return `${pct.toLocaleString('ko-KR', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}%`;
+}
+
+function formatKrw(value: unknown): string {
+  const num = toFiniteNumber(value);
+  if (num === null) {
+    if (typeof value === 'string' && value.trim().length > 0) return `${value.trim()}원`;
+    return '-';
+  }
+
+  return `${Math.round(num).toLocaleString('ko-KR')}원`;
+}
+
+function formatBroker(value: unknown): string {
+  if (typeof value !== 'string') return '-';
+  const normalized = value.trim().toUpperCase();
+  return normalized.length > 0 ? normalized : '-';
+}
+
+function buildCircuitBreakerMessage(createdAt: string, details: unknown): string {
+  const parsed = asRecord(details);
+  const broker = formatBroker(parsed.broker);
+  const dailyPnL = formatKrw(parsed.dailyPnL);
+  const dailyPnLPct = formatPercent(parsed.dailyPnLPct);
+  const limit = formatPercent(parsed.limit);
+
+  return [
+    `발동 시각: ${toKstDisplay(createdAt)}`,
+    `브로커: ${broker}`,
+    `일 손익: ${dailyPnL}`,
+    `손실률: ${dailyPnLPct} (한도 ${limit})`,
+    '조치: 거래 자동 중단, 전체 포지션 청산',
+  ].join('\n');
+}
 
 /**
  * risk_events 테이블 체크
@@ -50,11 +107,7 @@ export async function checkRiskEvents(): Promise<AlertEvent[]> {
       level: 'CRIT',
       category: 'circuit_breaker',
       title: '🚨 서킷 브레이커 발동',
-      message: [
-        `발동 시각: ${toKstIso(latest.created_at)}`,
-        `상세: ${JSON.stringify(latest.violation_details, null, 2)}`,
-        '조치: 거래 자동 중단, 모든 포지션 청산',
-      ].join('\n'),
+      message: buildCircuitBreakerMessage(latest.created_at, latest.violation_details),
       market: 'GLOBAL' as const,
       at: nowIso(),
     });

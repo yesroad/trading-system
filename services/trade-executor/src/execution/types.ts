@@ -41,6 +41,10 @@ export interface ExecuteOrderParams {
 export interface OrderExecutionResult {
   /** 성공 여부 */
   success: boolean;
+  /** 주문 스킵 여부 (비실행) */
+  skipped?: boolean;
+  /** 스킵 사유 */
+  skipReason?: string;
   /** 거래 ID (trades 테이블) */
   tradeId?: string;
   /** 브로커 주문 ID */

@@ -72,6 +72,11 @@
   - `CRYPTO` -> `UpbitClient`
 - 주문 타입: 현재 `MARKET` 고정
 - `DRY_RUN=true`면 브로커 실제 주문 전송 없이 스킵 처리
+- `CRYPTO SELL` 사전 검증:
+  - Upbit 계좌의 `available(balance-locked)` 기준으로 주문 수량 자동 보정
+  - 보유 수량 없음이면 `SKIPPED`
+  - 추정 주문금액(`수량 * 현재가`)이 5,000 KRW 미만이면 `SKIPPED`
+  - 브로커 응답이 최소금액/잔고부족/마켓미지원 계열이면 `FAILED`가 아닌 `SKIPPED`로 분류
 - 수수료/세금 기록은 브로커 응답 기반
   - 매매 경로와 분리된 별도 정산 워커가 후처리로 비용 확정
   - `UPBIT`: 주문/체결 조회 응답의 `paid_fee` 기반 저장
@@ -99,6 +104,7 @@
 - 컬럼이 없으면 `metadata.costs`에 fallback 저장
 - `metadata.costs.source`로 원천 구분 (`BROKER` | `UNAVAILABLE`)
 - 일일 P&L/Outcome 계산 시 수수료/세금을 차감한 순손익(net) 기준 사용
+- `SKIPPED` 주문은 `trades.status='simulated'`로 기록되어 실패율 집계 노이즈를 줄인다.
 
 ## 9. system_guard 상태 전이
 
