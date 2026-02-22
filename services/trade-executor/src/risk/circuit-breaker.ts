@@ -449,15 +449,47 @@ export async function checkCircuitBreaker(broker?: Broker): Promise<CircuitBreak
 async function setCooldown(cooldownUntil: string): Promise<void> {
   const supabase = getSupabase();
 
-  // system_guard 테이블에 쿨다운 시각 저장
-  // NOTE: circuit_breaker_cooldown_until 컬럼이 없다면 DB 마이그레이션 필요
-  const { error } = await supabase
+  const { data: guardRow, error: readError } = await supabase
     .from('system_guard')
-    .update({
-      circuit_breaker_cooldown_until: cooldownUntil,
-      updated_at: nowIso(),
-    })
-    .eq('id', SYSTEM_GUARD_ID);
+    .select('*')
+    .eq('id', SYSTEM_GUARD_ID)
+    .maybeSingle();
+
+  if (readError) {
+    logger.error('쿨다운 상태 조회 실패', { error: readError });
+    return;
+  }
+
+  if (!guardRow || typeof guardRow !== 'object') {
+    logger.warn('쿨다운 상태 저장 스킵: system_guard row 없음', { id: SYSTEM_GUARD_ID });
+    return;
+  }
+
+  const guardRecord = guardRow as Record<string, unknown>;
+  const patch: Record<string, unknown> = {
+    updated_at: nowIso(),
+  };
+
+  if (Object.prototype.hasOwnProperty.call(guardRecord, 'cooldown_until')) {
+    patch.cooldown_until = cooldownUntil;
+  }
+  if (Object.prototype.hasOwnProperty.call(guardRecord, 'token_cooldown_until')) {
+    patch.token_cooldown_until = cooldownUntil;
+  }
+  if (Object.prototype.hasOwnProperty.call(guardRecord, 'circuit_breaker_cooldown_until')) {
+    patch.circuit_breaker_cooldown_until = cooldownUntil;
+  }
+
+  if (
+    patch.cooldown_until === undefined &&
+    patch.token_cooldown_until === undefined &&
+    patch.circuit_breaker_cooldown_until === undefined
+  ) {
+    logger.warn('쿨다운 상태 저장 스킵: 지원되는 cooldown 컬럼 없음');
+    return;
+  }
+
+  const { error } = await supabase.from('system_guard').update(patch).eq('id', SYSTEM_GUARD_ID);
 
   if (error) {
     logger.error('쿨다운 상태 저장 실패', { error, cooldownUntil });
@@ -481,7 +513,7 @@ export async function isInCooldown(): Promise<boolean> {
   // system_guard 테이블에서 쿨다운 시각 조회
   const { data, error } = await supabase
     .from('system_guard')
-    .select('circuit_breaker_cooldown_until')
+    .select('*')
     .eq('id', SYSTEM_GUARD_ID)
     .maybeSingle();
 
@@ -491,12 +523,23 @@ export async function isInCooldown(): Promise<boolean> {
     return false;
   }
 
-  if (!data || !data.circuit_breaker_cooldown_until) {
+  if (!data || typeof data !== 'object') {
     // 쿨다운 시각이 설정되지 않음
     return false;
   }
 
-  const cooldownUntil = DateTime.fromISO(data.circuit_breaker_cooldown_until);
+  const row = data as Record<string, unknown>;
+  const cooldownRaw =
+    (typeof row.cooldown_until === 'string' && row.cooldown_until) ||
+    (typeof row.token_cooldown_until === 'string' && row.token_cooldown_until) ||
+    (typeof row.circuit_breaker_cooldown_until === 'string' && row.circuit_breaker_cooldown_until) ||
+    null;
+
+  if (!cooldownRaw) {
+    return false;
+  }
+
+  const cooldownUntil = DateTime.fromISO(cooldownRaw);
   const now = DateTime.now();
 
   const inCooldown = now < cooldownUntil;
