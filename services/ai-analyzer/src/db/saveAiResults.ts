@@ -32,6 +32,36 @@ function resolveSignalLinkAiAnalysisId(rawId: string | number | undefined): stri
   return normalizeUuid(rawId) ?? undefined;
 }
 
+async function loadHeldSymbols(market: Market): Promise<Set<string>> {
+  const broker = getBroker(market);
+
+  const { data, error } = await supabase
+    .from('positions')
+    .select('symbol,qty')
+    .eq('broker', broker)
+    .eq('market', market)
+    .gt('qty', 0);
+
+  if (error) {
+    logger.error('보유 포지션 조회 실패', {
+      broker,
+      market,
+      error: serializeError(error),
+    });
+    return new Set<string>();
+  }
+
+  const held = new Set<string>();
+  for (const row of data ?? []) {
+    const symbol = (row as { symbol?: unknown }).symbol;
+    if (typeof symbol === 'string' && symbol.length > 0) {
+      held.add(symbol.toUpperCase());
+    }
+  }
+
+  return held;
+}
+
 /**
  * ✅ ai_analysis_results 테이블에 "targets별 N건" 저장
  * 스키마:
@@ -103,6 +133,7 @@ export async function saveAiResults(
   // ✨ Phase 3: AI 분석 결과로부터 거래 신호 생성
   if (insertedRows && insertedRows.length > 0) {
     console.log(`[Signal] 신호 생성 시작 | count=${insertedRows.length}`);
+    const heldSymbols = await loadHeldSymbols(market);
 
     let signalCount = 0;
     let skipCount = 0;
@@ -115,7 +146,11 @@ export async function saveAiResults(
       const confidence = (row as { confidence?: number }).confidence;
       const summary = (row as { summary?: string }).summary;
 
-      if (typeof symbol !== 'string' || typeof decision !== 'string' || typeof confidence !== 'number') {
+      if (
+        typeof symbol !== 'string' ||
+        typeof decision !== 'string' ||
+        typeof confidence !== 'number'
+      ) {
         console.warn(`[Signal] 유효하지 않은 AI 결과 건너뜀 | row=${JSON.stringify(row)}`);
         continue;
       }
@@ -137,6 +172,35 @@ export async function saveAiResults(
       // BUY, SELL만 신호 생성
       if (decision !== 'BUY' && decision !== 'SELL') {
         skipCount++;
+        continue;
+      }
+
+      const normalizedSymbol = symbol.toUpperCase();
+      if (decision === 'SELL' && !heldSymbols.has(normalizedSymbol)) {
+        skipCount++;
+        logger.info('SELL 신호 생성 스킵 - 보유 포지션 없음', {
+          symbol: normalizedSymbol,
+          market,
+          broker: getBroker(market),
+        });
+        await logSignalGenerationFailure({
+          aiAnalysisId,
+          symbol: normalizedSymbol,
+          market,
+          failureReason: '[SELL_NO_POSITION] 보유 포지션이 없어 SELL 신호를 생성하지 않습니다',
+          failureType: 'validation_failed',
+          errorDetails: {
+            failureCode: 'SELL_NO_POSITION',
+          },
+        }).catch((err) => {
+          logger.error('SELL 스킵 사유 기록 실패', {
+            symbol: normalizedSymbol,
+            market,
+            aiAnalysisId: aiAnalysisId ?? null,
+            rawAiAnalysisId: rawAiAnalysisId ?? null,
+            error: serializeError(err),
+          });
+        });
         continue;
       }
 

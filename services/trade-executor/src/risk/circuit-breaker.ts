@@ -5,12 +5,18 @@ import { getSupabase, logRiskEvent } from '@workspace/db-client';
 import { getCurrentPositionValue } from './exposure-tracker.js';
 import { liquidateAllUpbitPositions, createLiveDeps } from './liquidator.js';
 import type { LiquidateOptions } from './liquidator.js';
-import type { CircuitBreakerState, DailyPnLResult, Broker } from './types.js';
+import type { CircuitBreakerState, DailyPnLResult, Broker, Market } from './types.js';
 
 const logger = createLogger('circuit-breaker');
 type AccountCashRow = Record<string, unknown>;
 type TradeRow = Record<string, unknown>;
+type PositionRow = Record<string, unknown>;
 const SYSTEM_GUARD_ID = 1;
+const PROCESS_STARTED_AT = DateTime.now().toUTC();
+const CIRCUIT_BREAKER_MAX_SNAPSHOT_AGE_MIN =
+  envNumber('CIRCUIT_BREAKER_MAX_SNAPSHOT_AGE_MIN', 20) ?? 20;
+const CIRCUIT_BREAKER_STARTUP_GRACE_SEC =
+  envNumber('CIRCUIT_BREAKER_STARTUP_GRACE_SEC', 120) ?? 120;
 
 /**
  * 서킷 브레이커 설정
@@ -21,6 +27,40 @@ const CIRCUIT_BREAKER_CONFIG = {
   /** 쿨다운 시간 (분) */
   COOLDOWN_MINUTES: 60,
 };
+
+type CircuitBreakerCheckParams = {
+  broker: Broker;
+  market?: Market;
+};
+
+type SnapshotAgeResult = {
+  stale: boolean;
+  reasons: string[];
+  maxAgeMinutes: number | null;
+};
+
+function isMissingColumnError(
+  error: { code?: string; message?: string } | null,
+  column: string,
+): boolean {
+  if (!error) return false;
+  const message = error.message ?? '';
+  const isMissingColumnCode = error.code === 'PGRST204' || error.code === '42703';
+  return (
+    message.includes(column) &&
+    (isMissingColumnCode || message.includes('schema cache') || message.includes('column'))
+  );
+}
+
+function resolveIsoDateTime(row: Record<string, unknown>, keys: string[]): DateTime | null {
+  for (const key of keys) {
+    const raw = row[key];
+    if (typeof raw !== 'string' || raw.length === 0) continue;
+    const parsed = DateTime.fromISO(raw);
+    if (parsed.isValid) return parsed;
+  }
+  return null;
+}
 
 function resolveCashAmount(row: AccountCashRow | null): Big {
   if (!row) return new Big(0);
@@ -166,8 +206,9 @@ export function calculateRealizedPnLFromTrades(trades: TradeRow[]): {
  * @param broker - 브로커 (선택)
  * @returns 실현 손익
  */
-async function calculateRealizedPnL(broker?: Broker): Promise<Big> {
+async function calculateRealizedPnL(params: CircuitBreakerCheckParams): Promise<Big> {
   const supabase = getSupabase();
+  const { broker, market } = params;
 
   // 오늘 00:00 UTC
   const todayStart = DateTime.now().toUTC().startOf('day').toISO();
@@ -181,11 +222,12 @@ async function calculateRealizedPnL(broker?: Broker): Promise<Big> {
     .select('*')
     .gte('executed_at', todayStart)
     .eq('status', 'filled')
+    .eq('broker', broker)
     .order('executed_at', { ascending: true })
     .order('id', { ascending: true });
 
-  if (broker) {
-    query = query.eq('broker', broker);
+  if (market) {
+    query = query.eq('market', market);
   }
 
   const { data, error } = await query;
@@ -201,6 +243,7 @@ async function calculateRealizedPnL(broker?: Broker): Promise<Big> {
   if (unmatchedSellCount > 0) {
     logger.warn('기초 보유분 원가 미확정으로 일부 SELL 실현손익 제외', {
       broker,
+      market,
       unmatchedSellCount,
     });
   }
@@ -216,61 +259,134 @@ async function calculateRealizedPnL(broker?: Broker): Promise<Big> {
  * @param broker - 브로커 (선택)
  * @returns 미실현 손익
  */
-async function calculateUnrealizedPnL(broker?: Broker): Promise<Big> {
+async function loadOpenPositions(params: CircuitBreakerCheckParams): Promise<PositionRow[]> {
   const supabase = getSupabase();
+  const { broker, market } = params;
 
-  // 보유 포지션 조회
-  let query = supabase.from('positions').select('symbol, market, qty, avg_price').gt('qty', 0);
+  let query = supabase
+    .from('positions')
+    .select('symbol, market, qty, avg_price, updated_at')
+    .gt('qty', 0)
+    .eq('broker', broker);
 
-  if (broker) {
-    query = query.eq('broker', broker);
+  if (market) {
+    query = query.eq('market', market);
   }
 
-  const { data: positions, error } = await query;
+  const { data, error: initialError } = await query;
+  let error = initialError;
+  let rows = (data ?? []) as PositionRow[];
+
+  if (error && isMissingColumnError(error, 'updated_at')) {
+    let fallbackQuery = supabase
+      .from('positions')
+      .select('symbol, market, qty, avg_price')
+      .gt('qty', 0)
+      .eq('broker', broker);
+    if (market) {
+      fallbackQuery = fallbackQuery.eq('market', market);
+    }
+
+    const fallbackRes = await fallbackQuery;
+    rows = (fallbackRes.data ?? []) as PositionRow[];
+    error = fallbackRes.error;
+  }
 
   if (error) {
-    logger.error('포지션 조회 실패', { error });
+    logger.error('포지션 조회 실패', { broker, market, error });
     throw new Error(`포지션 조회 실패: ${error.message}`);
   }
 
-  if (!positions || positions.length === 0) {
-    return new Big(0);
+  return rows;
+}
+
+async function calculateUnrealizedPnLDetails(params: CircuitBreakerCheckParams): Promise<{
+  unrealizedPnL: Big;
+  positionValue: Big;
+  snapshotAge: SnapshotAgeResult;
+}> {
+  const { broker, market } = params;
+  const positions = await loadOpenPositions(params);
+
+  if (positions.length === 0) {
+    return {
+      unrealizedPnL: new Big(0),
+      positionValue: new Big(0),
+      snapshotAge: { stale: false, reasons: [], maxAgeMinutes: null },
+    };
   }
 
-  // 각 포지션의 미실현 손익 계산
   let totalUnrealizedPnL = new Big(0);
+  let totalPositionValue = new Big(0);
+
+  let oldestUpdatedAt: DateTime | null = null;
+  for (const row of positions) {
+    const updatedAt = resolveIsoDateTime(row, ['updated_at']);
+    if (!updatedAt) continue;
+    if (!oldestUpdatedAt || updatedAt < oldestUpdatedAt) {
+      oldestUpdatedAt = updatedAt;
+    }
+  }
 
   for (const position of positions) {
-    // 현재 포지션 가치
+    const symbol = String(position.symbol ?? '');
+    const positionMarket = String(position.market ?? '') as Market;
+    if (!symbol || !positionMarket) continue;
+
     const currentValue = await getCurrentPositionValue({
       broker,
-      market: position.market,
-      symbol: position.symbol,
+      market: positionMarket,
+      symbol,
     });
 
-    // 평균 단가 기준 원가
-    const costBasis = new Big(position.qty).times(new Big(position.avg_price));
+    const qty = parseBigAmount(position.qty);
+    const avgPrice = parseBigAmount(position.avg_price);
+    const costBasis = qty.times(avgPrice);
 
-    // 미실현 손익 = 현재 가치 - 원가
     const unrealizedPnL = currentValue.minus(costBasis);
     totalUnrealizedPnL = totalUnrealizedPnL.plus(unrealizedPnL);
+    totalPositionValue = totalPositionValue.plus(currentValue);
 
     logger.debug('포지션 미실현 손익 계산', {
-      symbol: position.symbol,
-      qty: position.qty,
-      avgPrice: position.avg_price,
+      broker,
+      market: positionMarket,
+      symbol,
+      qty: qty.toString(),
+      avgPrice: avgPrice.toString(),
       currentValue: currentValue.toString(),
       costBasis: costBasis.toString(),
       unrealizedPnL: unrealizedPnL.toString(),
     });
   }
 
+  let positionSnapshotAge: SnapshotAgeResult = { stale: false, reasons: [], maxAgeMinutes: null };
+  if (oldestUpdatedAt) {
+    const ageMinutes = DateTime.now().diff(oldestUpdatedAt, 'minutes').minutes;
+    positionSnapshotAge = {
+      stale: ageMinutes > CIRCUIT_BREAKER_MAX_SNAPSHOT_AGE_MIN,
+      reasons:
+        ageMinutes > CIRCUIT_BREAKER_MAX_SNAPSHOT_AGE_MIN
+          ? [
+              `positions snapshot stale (${ageMinutes.toFixed(1)}m > ${CIRCUIT_BREAKER_MAX_SNAPSHOT_AGE_MIN}m)`,
+            ]
+          : [],
+      maxAgeMinutes: ageMinutes,
+    };
+  }
+
   logger.info('총 미실현 손익 계산 완료', {
     broker,
+    market,
     totalUnrealizedPnL: totalUnrealizedPnL.toString(),
+    totalPositionValue: totalPositionValue.toString(),
+    positionSnapshotAgeMinutes: positionSnapshotAge.maxAgeMinutes,
   });
 
-  return totalUnrealizedPnL;
+  return {
+    unrealizedPnL: totalUnrealizedPnL,
+    positionValue: totalPositionValue,
+    snapshotAge: positionSnapshotAge,
+  };
 }
 
 /**
@@ -278,46 +394,134 @@ async function calculateUnrealizedPnL(broker?: Broker): Promise<Big> {
  *
  * 실현 손익 + 미실현 손익을 계산합니다.
  *
- * @param broker - 브로커 (선택)
+ * @param params - 브로커/시장 범위
  * @returns 일일 P&L 결과
  */
-export async function calculateDailyPnL(broker?: Broker): Promise<DailyPnLResult> {
-  logger.info('일일 P&L 계산 시작', { broker });
-
-  const realizedPnL = await calculateRealizedPnL(broker);
-  const unrealizedPnL = await calculateUnrealizedPnL(broker);
-  const totalPnL = realizedPnL.plus(unrealizedPnL);
-
-  // 계좌 크기 조회
+async function loadAccountCashSnapshot(params: CircuitBreakerCheckParams): Promise<{
+  cashTotal: Big;
+  snapshotAge: SnapshotAgeResult;
+  rowCount: number;
+}> {
   const supabase = getSupabase();
-  let cashQuery = supabase.from('account_cash').select('*').limit(1);
+  const { broker, market } = params;
 
-  if (broker) {
-    cashQuery = cashQuery.eq('broker', broker);
+  let query = supabase.from('account_cash').select('*').eq('broker', broker);
+  if (market) {
+    query = query.eq('market', market);
   }
 
-  const { data: cashData, error: cashError } = await cashQuery.maybeSingle();
-  if (cashError) {
-    logger.error('계좌 현금 조회 실패', { broker, error: cashError });
+  const { data, error } = await query;
+  if (error) {
+    logger.error('계좌 현금 조회 실패', { broker, market, error });
+    throw new Error(`계좌 현금 조회 실패: ${error.message}`);
   }
-  const cash = resolveCashAmount((cashData ?? null) as AccountCashRow | null);
-  const accountSize = cash.gt(0) ? cash : new Big(1); // 0 분모 방지
 
-  const totalPnLPct = totalPnL.div(accountSize);
+  const rows = (data ?? []) as AccountCashRow[];
+  if (rows.length === 0) {
+    return {
+      cashTotal: new Big(0),
+      snapshotAge: {
+        stale: true,
+        reasons: ['account_cash snapshot missing'],
+        maxAgeMinutes: null,
+      },
+      rowCount: 0,
+    };
+  }
+
+  let cashTotal = new Big(0);
+  let oldestAsOf: DateTime | null = null;
+  for (const row of rows) {
+    cashTotal = cashTotal.plus(resolveCashAmount(row));
+    const asOf = resolveIsoDateTime(row, ['as_of', 'updated_at', 'created_at']);
+    if (!asOf) continue;
+    if (!oldestAsOf || asOf < oldestAsOf) {
+      oldestAsOf = asOf;
+    }
+  }
+
+  if (!oldestAsOf) {
+    return {
+      cashTotal,
+      snapshotAge: {
+        stale: false,
+        reasons: [],
+        maxAgeMinutes: null,
+      },
+      rowCount: rows.length,
+    };
+  }
+
+  const maxAgeMinutes = DateTime.now().diff(oldestAsOf, 'minutes').minutes;
+  return {
+    cashTotal,
+    snapshotAge: {
+      stale: maxAgeMinutes > CIRCUIT_BREAKER_MAX_SNAPSHOT_AGE_MIN,
+      reasons:
+        maxAgeMinutes > CIRCUIT_BREAKER_MAX_SNAPSHOT_AGE_MIN
+          ? [
+              `account_cash snapshot stale (${maxAgeMinutes.toFixed(1)}m > ${CIRCUIT_BREAKER_MAX_SNAPSHOT_AGE_MIN}m)`,
+            ]
+          : [],
+      maxAgeMinutes,
+    },
+    rowCount: rows.length,
+  };
+}
+
+export async function calculateDailyPnL(
+  params: CircuitBreakerCheckParams,
+): Promise<DailyPnLResult> {
+  const { broker, market } = params;
+  logger.info('일일 P&L 계산 시작', { broker, market });
+
+  const [realizedPnL, unrealized, cashSnapshot] = await Promise.all([
+    calculateRealizedPnL(params),
+    calculateUnrealizedPnLDetails(params),
+    loadAccountCashSnapshot(params),
+  ]);
+
+  const totalPnL = realizedPnL.plus(unrealized.unrealizedPnL);
+  const accountSize = cashSnapshot.cashTotal.plus(unrealized.positionValue);
+
+  const snapshotStaleReasons = [
+    ...cashSnapshot.snapshotAge.reasons,
+    ...unrealized.snapshotAge.reasons,
+  ];
+  if (accountSize.lte(0)) {
+    snapshotStaleReasons.push('account size <= 0');
+  }
+  const snapshotStale = snapshotStaleReasons.length > 0;
+
+  const safeAccountSize = accountSize.gt(0) ? accountSize : new Big(1);
+  const totalPnLPct = totalPnL.div(safeAccountSize);
 
   logger.info('일일 P&L 계산 완료', {
     broker,
+    market,
     realizedPnL: realizedPnL.toString(),
-    unrealizedPnL: unrealizedPnL.toString(),
+    unrealizedPnL: unrealized.unrealizedPnL.toString(),
+    cashTotal: cashSnapshot.cashTotal.toString(),
+    positionValue: unrealized.positionValue.toString(),
+    accountSize: accountSize.toString(),
     totalPnL: totalPnL.toString(),
     totalPnLPct: totalPnLPct.times(100).toFixed(2) + '%',
+    snapshotStale,
+    snapshotStaleReasons,
+    accountCashRows: cashSnapshot.rowCount,
+    accountCashMaxAgeMinutes: cashSnapshot.snapshotAge.maxAgeMinutes,
+    positionMaxAgeMinutes: unrealized.snapshotAge.maxAgeMinutes,
   });
 
   return {
     realizedPnL,
-    unrealizedPnL,
+    unrealizedPnL: unrealized.unrealizedPnL,
+    positionValue: unrealized.positionValue,
+    accountSize,
     totalPnL,
     totalPnLPct,
+    snapshotStale,
+    snapshotStaleReasons,
     calculatedAt: nowIso(),
   };
 }
@@ -373,20 +577,56 @@ async function liquidateAllPositions(liquidateOptions?: LiquidateOptions): Promi
  * - 전체 포지션 청산
  * - 60분 쿨다운
  *
- * @param broker - 브로커 (선택)
+ * @param params - 브로커/시장 범위
  * @returns 서킷 브레이커 상태
  */
-export async function checkCircuitBreaker(broker?: Broker): Promise<CircuitBreakerState> {
-  logger.debug('서킷 브레이커 체크 시작', { broker });
+export async function checkCircuitBreaker(
+  params: CircuitBreakerCheckParams,
+): Promise<CircuitBreakerState> {
+  const { broker, market } = params;
+  logger.debug('서킷 브레이커 체크 시작', { broker, market });
+
+  const uptimeSec = DateTime.now().toUTC().diff(PROCESS_STARTED_AT, 'seconds').seconds;
+  if (uptimeSec < CIRCUIT_BREAKER_STARTUP_GRACE_SEC) {
+    logger.info('서킷 브레이커 시작 유예 구간 - 체크 스킵', {
+      broker,
+      market,
+      uptimeSec: Number(uptimeSec.toFixed(1)),
+      startupGraceSec: CIRCUIT_BREAKER_STARTUP_GRACE_SEC,
+    });
+    return {
+      triggered: false,
+      reason: 'startup_grace',
+    };
+  }
 
   // 1. 일일 P&L 계산
-  const dailyPnL = await calculateDailyPnL(broker);
+  const dailyPnL = await calculateDailyPnL(params);
+
+  if (dailyPnL.snapshotStale) {
+    logger.warn('서킷 브레이커 데이터 신선도 미충족 - 발동 보류', {
+      broker,
+      market,
+      snapshotStaleReasons: dailyPnL.snapshotStaleReasons,
+    });
+    return {
+      triggered: false,
+      reason: 'snapshot_stale',
+      dailyPnL: dailyPnL.totalPnL,
+      dailyPnLPct: dailyPnL.totalPnLPct,
+    };
+  }
 
   // 2. 한도 체크
   if (dailyPnL.totalPnLPct.lte(CIRCUIT_BREAKER_CONFIG.MAX_DAILY_LOSS_PCT)) {
     logger.error('🚨 서킷 브레이커 발동!', {
+      broker,
+      market,
       dailyPnL: dailyPnL.totalPnL.toString(),
       dailyPnLPct: dailyPnL.totalPnLPct.times(100).toFixed(2) + '%',
+      accountSize: dailyPnL.accountSize.toString(),
+      cashTotal: dailyPnL.accountSize.minus(dailyPnL.positionValue).toString(),
+      positionValue: dailyPnL.positionValue.toString(),
       limit: CIRCUIT_BREAKER_CONFIG.MAX_DAILY_LOSS_PCT * 100 + '%',
     });
 
@@ -396,18 +636,30 @@ export async function checkCircuitBreaker(broker?: Broker): Promise<CircuitBreak
       violation_details: {
         dailyPnL: dailyPnL.totalPnL.toString(),
         dailyPnLPct: dailyPnL.totalPnLPct.toNumber(),
+        accountSize: dailyPnL.accountSize.toString(),
+        positionValue: dailyPnL.positionValue.toString(),
+        snapshotStale: dailyPnL.snapshotStale,
+        snapshotStaleReasons: dailyPnL.snapshotStaleReasons,
         limit: CIRCUIT_BREAKER_CONFIG.MAX_DAILY_LOSS_PCT,
         broker,
+        market,
       },
       severity: 'critical',
     });
 
     // 4. 긴급 조치 (trading_enabled=false → Upbit 실시간 청산)
     await haltTrading();
-    await liquidateAllPositions({
-      dryRun: envBoolean('DRY_RUN', true),
-      liquidatePct: envNumber('LIQUIDATE_PCT', 1.0) ?? 1.0,
-    });
+    if (broker === 'UPBIT') {
+      await liquidateAllPositions({
+        dryRun: envBoolean('DRY_RUN', true),
+        liquidatePct: envNumber('LIQUIDATE_PCT', 1.0) ?? 1.0,
+      });
+    } else {
+      logger.warn('KIS 서킷 브레이커 발동: 자동 청산 미지원, 거래 중지만 수행', {
+        broker,
+        market,
+      });
+    }
 
     // 5. 쿨다운 시간 계산 및 저장
     const cooldownUntil = DateTime.now()
@@ -428,7 +680,12 @@ export async function checkCircuitBreaker(broker?: Broker): Promise<CircuitBreak
   }
 
   logger.debug('서킷 브레이커 정상', {
+    broker,
+    market,
     dailyPnLPct: dailyPnL.totalPnLPct.times(100).toFixed(2) + '%',
+    accountSize: dailyPnL.accountSize.toString(),
+    cashTotal: dailyPnL.accountSize.minus(dailyPnL.positionValue).toString(),
+    positionValue: dailyPnL.positionValue.toString(),
   });
 
   return {
@@ -532,7 +789,8 @@ export async function isInCooldown(): Promise<boolean> {
   const cooldownRaw =
     (typeof row.cooldown_until === 'string' && row.cooldown_until) ||
     (typeof row.token_cooldown_until === 'string' && row.token_cooldown_until) ||
-    (typeof row.circuit_breaker_cooldown_until === 'string' && row.circuit_breaker_cooldown_until) ||
+    (typeof row.circuit_breaker_cooldown_until === 'string' &&
+      row.circuit_breaker_cooldown_until) ||
     null;
 
   if (!cooldownRaw) {

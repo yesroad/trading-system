@@ -8,7 +8,7 @@ import {
   markSignalConsumed,
 } from '@workspace/db-client';
 
-import { EXECUTE_MARKETS, type Market } from './config/markets.js';
+import { EXECUTE_MARKETS, marketToBroker, type Market } from './config/markets.js';
 import { TRADING_CONFIG } from './config/trading.js';
 import { checkAllGuards } from './decision/guards.js';
 import { dedupeLatestSignalsByMarketSymbol } from './decision/signal-dedupe.js';
@@ -465,19 +465,26 @@ export async function mainLoop(): Promise<void> {
  * 5분마다 서킷 브레이커 상태를 확인합니다.
  */
 function startCircuitBreakerMonitoring(): void {
-  logger.info('서킷 브레이커 모니터링 시작 (5분 간격)');
-
-  // 즉시 한 번 실행
-  checkCircuitBreaker().catch((error) => {
-    logger.error('서킷 브레이커 체크 실패', { error });
+  logger.info('서킷 브레이커 모니터링 시작 (5분 간격)', {
+    markets: EXECUTE_MARKETS,
   });
 
-  // 5분마다 실행
+  const runCircuitBreakerChecks = async () => {
+    for (const market of EXECUTE_MARKETS) {
+      const broker = marketToBroker(market);
+      try {
+        await checkCircuitBreaker({ broker, market });
+      } catch (error) {
+        logger.error('서킷 브레이커 체크 실패', { broker, market, error });
+      }
+    }
+  };
+
+  void runCircuitBreakerChecks();
+
   setInterval(
     () => {
-      checkCircuitBreaker().catch((error) => {
-        logger.error('서킷 브레이커 체크 실패', { error });
-      });
+      void runCircuitBreakerChecks();
     },
     5 * 60 * 1000,
   );
