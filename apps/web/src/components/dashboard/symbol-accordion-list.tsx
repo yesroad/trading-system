@@ -13,6 +13,7 @@ import { Card, CardContent } from '@/components/ui/card';
 import { formatCurrency, formatLocalDateTime, toPercentString } from './format';
 
 const PAGE_SIZE = 10;
+const UNKNOWN_TEXT = '정보 없음';
 
 function pnlTone(value: string | null) {
   if (value === null) return 'bg-slate-100 text-slate-700';
@@ -75,7 +76,7 @@ export function SymbolAccordionList({
                 ? formatCurrency(item.marketValue)
                 : isPriceUnavailable
                   ? '거래지원종료(시세없음)'
-                  : 'N/A';
+                  : UNKNOWN_TEXT;
             const avgPriceText = isCostBasisUnknown ? '평단 미확인' : formatCurrency(item.avgPrice);
             const currentPriceText = isPriceUnavailable
               ? '거래지원종료(시세없음)'
@@ -84,8 +85,8 @@ export function SymbolAccordionList({
               item.unrealizedPnl !== null
                 ? formatCurrency(item.unrealizedPnl)
                 : isPriceUnavailable || isCostBasisUnknown
-                  ? (item.note ?? 'N/A')
-                  : 'N/A';
+                  ? (item.note ?? UNKNOWN_TEXT)
+                  : UNKNOWN_TEXT;
             const investedText = isCostBasisUnknown ? '원금 미확인' : formatCurrency(item.invested);
             const priceUpdatedText = isPriceUnavailable
               ? '시세 없음'

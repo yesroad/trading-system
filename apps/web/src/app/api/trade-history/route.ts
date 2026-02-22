@@ -34,6 +34,13 @@ type TradeExecutionRow = {
   executed_at: Nullable<string>;
 };
 
+type AceLogReasonRow = {
+  id: Nullable<string>;
+  trade_id: Nullable<string>;
+  execution: unknown;
+  aspiration: unknown;
+};
+
 function getSupabase() {
   if (!supabase) {
     supabase = createClient(envServer('SUPABASE_URL'), envServer('SUPABASE_KEY'), {
@@ -158,6 +165,21 @@ function pickRecord(metadata: JsonRecord, keys: string[]): JsonRecord | null {
     if (value) return value;
   }
   return null;
+}
+
+function pickAceLogId(metadata: JsonRecord): string | null {
+  return pickString(metadata, ['aceLogId', 'ace_log_id', 'acelogid']);
+}
+
+function pickAceDecisionReason(row: AceLogReasonRow): string | null {
+  const execution = toRecord(row.execution) ?? {};
+  const aspiration = toRecord(row.aspiration) ?? {};
+  return (
+    toStringOrNull(execution.reason) ??
+    toStringOrNull(execution.decision_reason) ??
+    toStringOrNull(aspiration.strategy) ??
+    null
+  );
 }
 
 function containsKeyword(raw: string, keywords: string[]): boolean {
@@ -364,8 +386,81 @@ export async function GET(req: Request) {
     }
 
     const rows = (data ?? []) as TradeExecutionRow[];
+
+    const aceLogIds = new Set<string>();
+    const tradeIds = new Set<string>();
+    rows.forEach((row) => {
+      const metadata = toRecord(row.metadata) ?? {};
+      const aceLogId = pickAceLogId(metadata);
+      if (aceLogId) {
+        aceLogIds.add(aceLogId);
+      }
+      if (row.id) {
+        tradeIds.add(row.id);
+      }
+    });
+
+    const aceReasonByLogId = new Map<string, string>();
+    const aceReasonByTradeId = new Map<string, string>();
+
+    const aceLookups: Promise<void>[] = [];
+    if (aceLogIds.size > 0) {
+      aceLookups.push(
+        (async () => {
+          const { data: aceRows, error: aceError } = await client
+            .from('ace_logs')
+            .select('id,trade_id,execution,aspiration')
+            .in('id', Array.from(aceLogIds));
+          if (aceError) {
+            console.warn('[trade-history API] ace_logs(id) 조회 실패:', aceError.message);
+            return;
+          }
+          ((aceRows ?? []) as AceLogReasonRow[]).forEach((aceRow) => {
+            const reason = pickAceDecisionReason(aceRow);
+            if (!reason) return;
+            if (aceRow.id) {
+              aceReasonByLogId.set(aceRow.id, reason);
+            }
+            if (aceRow.trade_id) {
+              aceReasonByTradeId.set(aceRow.trade_id, reason);
+            }
+          });
+        })(),
+      );
+    }
+
+    if (tradeIds.size > 0) {
+      aceLookups.push(
+        (async () => {
+          const { data: aceRows, error: aceError } = await client
+            .from('ace_logs')
+            .select('id,trade_id,execution,aspiration')
+            .in('trade_id', Array.from(tradeIds));
+          if (aceError) {
+            console.warn('[trade-history API] ace_logs(trade_id) 조회 실패:', aceError.message);
+            return;
+          }
+          ((aceRows ?? []) as AceLogReasonRow[]).forEach((aceRow) => {
+            const reason = pickAceDecisionReason(aceRow);
+            if (!reason) return;
+            if (aceRow.id) {
+              aceReasonByLogId.set(aceRow.id, reason);
+            }
+            if (aceRow.trade_id) {
+              aceReasonByTradeId.set(aceRow.trade_id, reason);
+            }
+          });
+        })(),
+      );
+    }
+
+    if (aceLookups.length > 0) {
+      await Promise.all(aceLookups);
+    }
+
     const mapped: TradeExecutionDTO[] = rows.map((row) => {
       const metadata = toRecord(row.metadata) ?? {};
+      const aceLogId = pickAceLogId(metadata);
       const normalizedMarket = resolveMarket({
         market: row.market,
         symbol: row.symbol,
@@ -391,9 +486,20 @@ export async function GET(req: Request) {
       const executedAt = row.executed_at ?? null;
       const errorSummary =
         pickString(metadata, ['error_summary', 'errorSummary', 'error', 'message']) ?? null;
+      const decisionReason =
+        (aceLogId ? aceReasonByLogId.get(aceLogId) : null) ??
+        (row.id ? aceReasonByTradeId.get(row.id) : null) ??
+        pickString(metadata, [
+          'decision_reason',
+          'decisionReason',
+          'reason',
+          'signal_reason',
+          'entry_reason',
+        ]) ??
+        null;
       const riskDecisionSummary =
         pickString(metadata, ['risk_decision_summary', 'riskDecisionSummary', 'risk_summary']) ??
-        null;
+        decisionReason;
 
       const entryPrice = pickNumber(metadata, ['entry_price', 'entryPrice']);
       const targetPrice = pickNumber(metadata, ['target_price', 'targetPrice', 'tp_price']);
@@ -412,6 +518,7 @@ export async function GET(req: Request) {
         trade_status: tradeStatus,
         reject_reason: rejectReason,
         error_summary: errorSummary,
+        decision_reason: decisionReason,
         risk_decision_summary: riskDecisionSummary,
         quantity: qty,
         price,

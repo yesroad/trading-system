@@ -20,7 +20,8 @@ import { formatCurrency, formatLocalDateTime, formatNumber, toPercentString } fr
 import { MarketTabs } from './market-tabs';
 import { ROUTE_TO_MARKET, type DashboardRouteKey } from './types';
 
-const HISTORY_LIMIT = 8;
+const RECENT_SIGNAL_PAGE_SIZE = 3;
+const RECENT_TRADE_PAGE_SIZE = 3;
 const RISK_ALERT_LIMIT = 2;
 const POSITION_LIMIT = 20;
 
@@ -67,6 +68,70 @@ function queueStatusTone(status: TradingSignalDTO['queue_status']): string {
   if (status === 'PENDING') return 'bg-slate-100 text-slate-700';
   if (status === 'EXECUTED') return 'bg-emerald-100 text-emerald-700';
   return 'bg-rose-100 text-rose-700';
+}
+
+function rejectReasonLabel(reason: TradeExecutionDTO['reject_reason'] | null): string | null {
+  if (!reason) return null;
+  if (reason === 'INSUFFICIENT_BALANCE') return '주문 가능 잔고 부족';
+  if (reason === 'SPOT_SELL_WITHOUT_HOLDINGS') return '보유 수량 부족으로 매도 거절';
+  if (reason === 'RISK_LIMIT_EXCEEDED') return '리스크 한도 초과로 차단';
+  if (reason === 'CIRCUIT_BREAKER_BLOCKED') return '서킷 브레이커로 차단';
+  if (reason === 'DATA_STALE') return '시장 데이터 지연으로 차단';
+  if (reason === 'DB_SYNC_DEGRADED') return 'DB 동기화 지연으로 차단';
+  return reason;
+}
+
+function outcomeReasonLabel(outcome: TradeExecutionDTO['outcome']): string | null {
+  if (!outcome) return null;
+  if (outcome === 'TP') return '익절 조건 충족';
+  if (outcome === 'SL') return '손절 조건 충족';
+  if (outcome === 'MANUAL') return '수동 청산';
+  if (outcome === 'CIRCUIT_BREAKER') return '서킷 브레이커 청산';
+  if (outcome === 'FORCE_RECONCILE') return '포지션 강제 동기화 청산';
+  return outcome;
+}
+
+function humanizeReasonText(raw: string): string {
+  const normalized = raw.trim();
+  if (!normalized) return '';
+
+  const upper = normalized.toUpperCase();
+  if (upper === 'CIRCUIT_BREAKER' || upper.includes('CIRCUIT_BREAKER')) {
+    return '서킷 브레이커로 거래 차단/청산';
+  }
+  if (upper.includes('INSUFFICIENT_BALANCE') || upper.includes('NOT_ENOUGH_BALANCE')) {
+    return '주문 가능 잔고 부족';
+  }
+  if (upper.includes('MIN_ORDER') || upper.includes('최소주문금액')) {
+    return '최소 주문 금액 미달';
+  }
+  if (upper.includes('DATA_STALE') || upper.includes('STALE')) {
+    return '시장 데이터 지연으로 스킵';
+  }
+  if (upper.includes('RISK_LIMIT') || upper.includes('EXPOSURE')) {
+    return '리스크 한도 초과';
+  }
+  if (upper.includes('DB_SYNC') || upper.includes('SCHEMA_CACHE') || upper.includes('RECONCILE')) {
+    return 'DB 동기화 이슈로 스킵';
+  }
+  return normalized;
+}
+
+function circuitReasonLabel(rawReason: string | null): string {
+  const reason = String(rawReason ?? '').trim();
+  if (!reason) return '원인 미상';
+
+  const upper = reason.toUpperCase();
+  if (upper === 'CIRCUIT_BREAKER' || upper.includes('CIRCUIT_BREAKER')) {
+    return '일일 손실 한도 초과로 자동 차단';
+  }
+  if (upper === 'RISK_EVENTS' || upper === 'RISK_EVENT') {
+    return '리스크 이벤트 누적으로 자동 차단';
+  }
+  if (upper.includes('LOSS') || upper.includes('DRAWDOWN')) {
+    return '손실 제한 조건 충족으로 자동 차단';
+  }
+  return reason;
 }
 
 function tradeStatusLabel(status: TradeStatus): string {
@@ -180,9 +245,7 @@ function buildDashboardAlerts(snapshot: OpsSnapshot, incidents: IncidentDTO[]): 
     alerts.push({
       id: 'system:circuit-triggered',
       title: '서킷 브레이커 발동',
-      summary:
-        snapshot.systemStatus.circuitBreaker.reason ??
-        '자동 차단이 활성화되어 주문 실행이 중지되었습니다.',
+      summary: circuitReasonLabel(snapshot.systemStatus.circuitBreaker.reason),
       level: 'CRITICAL',
       triggeredAtUtc:
         snapshot.systemStatus.circuitBreaker.triggeredAtUtc ??
@@ -257,22 +320,52 @@ function toExecutedAmount(trade: TradeExecutionDTO): string {
     const amount = new Big(trade.executed_qty).times(trade.executed_price).toFixed(2);
     return formatCurrency(amount);
   } catch {
-    return 'N/A';
+    return '정보 없음';
   }
 }
 
 function recentTradeReason(trade: TradeExecutionDTO): string {
-  return (
-    trade.risk_decision_summary ??
-    trade.error_summary ??
-    trade.outcome ??
-    trade.reject_reason ??
-    '사유 없음'
-  );
+  const directReason =
+    trade.decision_reason ?? trade.risk_decision_summary ?? trade.error_summary ?? null;
+  if (directReason) return humanizeReasonText(directReason);
+
+  const outcome = outcomeReasonLabel(trade.outcome);
+  if (outcome) return outcome;
+
+  const reject = rejectReasonLabel(trade.reject_reason);
+  if (reject) return reject;
+
+  if (trade.trade_status === 'SUCCESS') {
+    return trade.side === 'BUY' ? '매수 신호 체결' : '매도 신호 체결';
+  }
+  if (trade.trade_status === 'REJECTED_RISK') return '리스크 룰로 주문 거절';
+  if (trade.trade_status === 'FAILED_BROKER') return '브로커 주문 실패';
+  if (trade.trade_status === 'SYNC_FAILED_DB') return '주문 후 DB 동기화 실패';
+  if (trade.trade_status === 'SKIPPED') return '전략 조건으로 주문 스킵';
+  if (trade.trade_status === 'CANCELED') return '주문 취소';
+  if (trade.trade_status === 'PENDING') return '주문 대기';
+  return '사유 데이터 없음';
+}
+
+function signalReason(signal: TradingSignalDTO): string {
+  const direct =
+    signal.reason ??
+    signal.decision_summary ??
+    signal.risk_decision ??
+    rejectReasonLabel(signal.reject_reason);
+  if (direct) return humanizeReasonText(direct);
+
+  if (signal.queue_status === 'EXECUTED') {
+    return signal.signal_type === 'BUY' ? '매수 신호 실행' : '매도 신호 실행';
+  }
+  if (signal.queue_status === 'REJECTED') return '리스크/주문 조건으로 거절';
+  return '신호 대기 중';
 }
 
 export function DashboardShell({ routeKey }: { routeKey: DashboardRouteKey }) {
   const [compactMode, setCompactMode] = React.useState(true);
+  const [cryptoSignalPage, setCryptoSignalPage] = React.useState(1);
+  const [recentTradePage, setRecentTradePage] = React.useState(1);
 
   const selectedMarket = ROUTE_TO_MARKET[routeKey];
   const snapshotQuery = useSnapshotQuery({ refetchInterval: 30_000 });
@@ -285,7 +378,7 @@ export function DashboardShell({ routeKey }: { routeKey: DashboardRouteKey }) {
     market: selectedMarket,
     status: selectedMarket === 'CRYPTO' ? 'SUCCESS' : undefined,
     page: 1,
-    pageSize: 12,
+    pageSize: 30,
     refetchInterval: 30_000,
   });
   const signalsQuery = useTradingSignalsQuery({
@@ -293,6 +386,52 @@ export function DashboardShell({ routeKey }: { routeKey: DashboardRouteKey }) {
     minConfidence: 0,
     refetchInterval: 30_000,
   });
+
+  const signals = (signalsQuery.data?.signals ?? []).filter(
+    (signal) => signal.market === selectedMarket,
+  );
+  const tradeRows = (tradeHistoryQuery.data?.trades ?? []).filter(
+    (trade) => trade.trade_status !== 'SKIPPED',
+  );
+
+  React.useEffect(() => {
+    setCryptoSignalPage(1);
+    setRecentTradePage(1);
+  }, [selectedMarket]);
+
+  const recentSignalsForCrypto = React.useMemo(
+    () =>
+      signals
+        .filter((signal) => signal.market === 'CRYPTO')
+        .sort(
+          (left, right) => parseIsoToMillis(right.created_at) - parseIsoToMillis(left.created_at),
+        ),
+    [signals],
+  );
+  const cryptoSignalPageCount = Math.max(
+    1,
+    Math.ceil(recentSignalsForCrypto.length / RECENT_SIGNAL_PAGE_SIZE),
+  );
+  const safeCryptoSignalPage = Math.min(cryptoSignalPage, cryptoSignalPageCount);
+  const pagedCryptoSignals = React.useMemo(
+    () =>
+      recentSignalsForCrypto.slice(
+        (safeCryptoSignalPage - 1) * RECENT_SIGNAL_PAGE_SIZE,
+        safeCryptoSignalPage * RECENT_SIGNAL_PAGE_SIZE,
+      ),
+    [recentSignalsForCrypto, safeCryptoSignalPage],
+  );
+
+  const recentTradePageCount = Math.max(1, Math.ceil(tradeRows.length / RECENT_TRADE_PAGE_SIZE));
+  const safeRecentTradePage = Math.min(recentTradePage, recentTradePageCount);
+  const pagedRecentTrades = React.useMemo(
+    () =>
+      tradeRows.slice(
+        (safeRecentTradePage - 1) * RECENT_TRADE_PAGE_SIZE,
+        safeRecentTradePage * RECENT_TRADE_PAGE_SIZE,
+      ),
+    [tradeRows, safeRecentTradePage],
+  );
 
   if (snapshotQuery.isLoading) {
     return (
@@ -320,32 +459,17 @@ export function DashboardShell({ routeKey }: { routeKey: DashboardRouteKey }) {
   const positions = snapshot.positions
     .filter((position) => position.market === selectedMarket)
     .slice(0, POSITION_LIMIT);
-
-  const signals = (signalsQuery.data?.signals ?? []).filter(
-    (signal) => signal.market === selectedMarket,
-  );
   const latestSignalBySymbol = mapLatestSignalBySymbol(signals);
-
-  const tradeRows = (tradeHistoryQuery.data?.trades ?? [])
-    .filter((trade) => trade.trade_status !== 'SKIPPED')
-    .slice(0, HISTORY_LIMIT);
-
   const riskIncidents = (riskQuery.data?.incidents ?? []).filter(
     (incident) => incident.market === selectedMarket || incident.market === 'ALL',
   );
   const alerts = buildDashboardAlerts(snapshot, riskIncidents);
-
   const systemState = resolveSystemState(snapshot, alerts.length);
   const isLive = snapshot.systemStatus.tradingMode === 'LIVE';
   const lastSyncedAt =
     snapshot.systemStatus.timeline.lastDataCollectedAtUtc ??
     snapshot.systemStatus.timeline.lastOrderExecutedAtUtc ??
     snapshot.updatedAt;
-
-  const recentSignalsForCrypto = signals
-    .filter((signal) => signal.market === 'CRYPTO')
-    .sort((left, right) => parseIsoToMillis(right.created_at) - parseIsoToMillis(left.created_at))
-    .slice(0, 8);
 
   return (
     <div className="space-y-4">
@@ -370,7 +494,7 @@ export function DashboardShell({ routeKey }: { routeKey: DashboardRouteKey }) {
 
           {snapshot.systemStatus.circuitBreaker.state === 'TRIGGERED' && (
             <div className="rounded-xl border border-rose-300 bg-rose-100 px-3 py-2 text-sm font-medium text-rose-800">
-              서킷 브레이커 발동: {snapshot.systemStatus.circuitBreaker.reason ?? '원인 미상'}
+              서킷 브레이커 발동: {circuitReasonLabel(snapshot.systemStatus.circuitBreaker.reason)}
             </div>
           )}
 
@@ -478,7 +602,7 @@ export function DashboardShell({ routeKey }: { routeKey: DashboardRouteKey }) {
                 {recentSignalsForCrypto.length === 0 ? (
                   <p className="text-sm text-slate-500">표시할 신호가 없습니다.</p>
                 ) : (
-                  recentSignalsForCrypto.map((signal) => (
+                  pagedCryptoSignals.map((signal) => (
                     <article
                       key={signal.id}
                       className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs"
@@ -503,15 +627,41 @@ export function DashboardShell({ routeKey }: { routeKey: DashboardRouteKey }) {
                       {hasValidPrice(signal.stop_loss) && (
                         <p className="text-slate-700">손절가: {formatCurrency(signal.stop_loss)}</p>
                       )}
-                      <p className="text-slate-600">
-                        사유:{' '}
-                        {signal.reason ??
-                          signal.decision_summary ??
-                          signal.reject_reason ??
-                          '사유 없음'}
-                      </p>
+                      <p className="text-slate-600">사유: {signalReason(signal)}</p>
                     </article>
                   ))
+                )}
+                {recentSignalsForCrypto.length > 0 && (
+                  <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                    <span>
+                      페이지 {safeCryptoSignalPage} / {cryptoSignalPageCount} (총{' '}
+                      {recentSignalsForCrypto.length}건)
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setCryptoSignalPage(Math.max(1, safeCryptoSignalPage - 1))}
+                        disabled={safeCryptoSignalPage <= 1}
+                      >
+                        이전
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() =>
+                          setCryptoSignalPage(
+                            Math.min(cryptoSignalPageCount, safeCryptoSignalPage + 1),
+                          )
+                        }
+                        disabled={safeCryptoSignalPage >= cryptoSignalPageCount}
+                      >
+                        다음
+                      </Button>
+                    </div>
+                  </div>
                 )}
               </CardContent>
             </Card>
@@ -525,7 +675,7 @@ export function DashboardShell({ routeKey }: { routeKey: DashboardRouteKey }) {
               {tradeRows.length === 0 ? (
                 <p className="text-sm text-slate-500">최근 체결 내역이 없습니다.</p>
               ) : (
-                tradeRows.map((trade: TradeExecutionDTO) => {
+                pagedRecentTrades.map((trade: TradeExecutionDTO) => {
                   const reason = recentTradeReason(trade);
                   return (
                     <article
@@ -546,7 +696,7 @@ export function DashboardShell({ routeKey }: { routeKey: DashboardRouteKey }) {
                         <p className="md:col-span-2">매수/매도 사유: {reason}</p>
                       </div>
 
-                      {trade.trade_status !== 'SUCCESS' && reason !== '사유 없음' && (
+                      {trade.trade_status !== 'SUCCESS' && reason !== '사유 데이터 없음' && (
                         <details className="mt-2 rounded-lg border border-slate-200 bg-slate-50 p-2">
                           <summary className="cursor-pointer text-slate-700">
                             실패 사유 자세히 보기
@@ -557,6 +707,35 @@ export function DashboardShell({ routeKey }: { routeKey: DashboardRouteKey }) {
                     </article>
                   );
                 })
+              )}
+              {tradeRows.length > 0 && (
+                <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                  <span>
+                    페이지 {safeRecentTradePage} / {recentTradePageCount} (총 {tradeRows.length}건)
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setRecentTradePage(Math.max(1, safeRecentTradePage - 1))}
+                      disabled={safeRecentTradePage <= 1}
+                    >
+                      이전
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() =>
+                        setRecentTradePage(Math.min(recentTradePageCount, safeRecentTradePage + 1))
+                      }
+                      disabled={safeRecentTradePage >= recentTradePageCount}
+                    >
+                      다음
+                    </Button>
+                  </div>
+                </div>
               )}
             </CardContent>
           </Card>

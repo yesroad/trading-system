@@ -1,5 +1,5 @@
-import { DashboardShell } from '@/components/dashboard/dashboard-shell';
+import { DashboardClientShell } from '@/components/dashboard/dashboard-client-shell';
 
 export default function KiaDashboardPage() {
-  return <DashboardShell routeKey="kia" />;
+  return <DashboardClientShell routeKey="kia" />;
 }
