@@ -109,4 +109,61 @@ describe('UpbitClient SELL precheck', () => {
     expect(result.status).toBe('SKIPPED');
     expect(result.message).toContain('[SKIPPED]');
   });
+
+  it('최소 주문금액 미달 BUY는 사전 SKIPPED 처리한다', async () => {
+    const result = await client.placeOrder({
+      market: 'CRYPTO',
+      symbol: 'KRW-CYBER',
+      side: 'BUY',
+      orderType: 'MARKET',
+      quantity: '3.29770178454545454545',
+      price: '946',
+    });
+
+    expect(result.status).toBe('SKIPPED');
+    expect(result.message).toContain('최소 주문금액 미달');
+    expect(fetchMock).toHaveBeenCalledTimes(0);
+  });
+
+  it('KRW 가용 잔고가 주문금액보다 부족하면 BUY를 SKIPPED 처리한다', async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(200, [{ currency: 'KRW', balance: '3000', locked: '0' }]),
+    );
+
+    const result = await client.placeOrder({
+      market: 'CRYPTO',
+      symbol: 'KRW-CYBER',
+      side: 'BUY',
+      orderType: 'MARKET',
+      quantity: '6',
+      price: '1000',
+    });
+
+    expect(result.status).toBe('SKIPPED');
+    expect(result.message).toContain('KRW 잔고 부족');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('비조치성 매수 오류도 FAILED 대신 SKIPPED로 매핑한다', async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse(200, [{ currency: 'KRW', balance: '100000', locked: '0' }]),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(400, { error: { message: '최소주문금액 이상으로 주문해주세요' } }),
+      );
+
+    const result = await client.placeOrder({
+      market: 'CRYPTO',
+      symbol: 'KRW-CYBER',
+      side: 'BUY',
+      orderType: 'MARKET',
+      quantity: '10',
+      price: '1000',
+    });
+
+    expect(result.status).toBe('SKIPPED');
+    expect(result.message).toContain('[SKIPPED]');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
 });

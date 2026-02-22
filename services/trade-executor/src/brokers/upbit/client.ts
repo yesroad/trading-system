@@ -26,7 +26,7 @@ type UpbitOrderResponse = {
   };
 };
 
-const UPBIT_MIN_SELL_NOTIONAL_KRW = new Big(5000);
+const UPBIT_MIN_ORDER_NOTIONAL_KRW = new Big(5000);
 
 function createAuthToken(payloadParams?: Record<string, string>): string {
   const accessKey = requireEnv('UPBIT_ACCESS_KEY');
@@ -66,10 +66,11 @@ function parsePositiveOrZero(value: string | undefined): Big {
   }
 }
 
-function isNonActionableSellError(message: string): boolean {
+function isNonActionableOrderError(message: string): boolean {
   const normalized = message.replace(/\s+/g, '').toLowerCase();
   return (
     normalized.includes('주문가능한최소금액') ||
+    normalized.includes('최소주문금액이상으로주문해주세요') ||
     normalized.includes('최소금액은5000krw') ||
     normalized.includes('최소주문금액') ||
     normalized.includes('다음마켓에없는종목') ||
@@ -106,7 +107,7 @@ export class UpbitClient implements BrokerClient {
     return Array.isArray(body) ? (body as UpbitAccountRow[]) : [];
   }
 
-  private async getAvailableSellQty(currency: string): Promise<Big> {
+  private async getAvailableBalance(currency: string): Promise<Big> {
     const accounts = await this.fetchAccounts();
     const account = accounts.find((row) => row.currency?.toUpperCase() === currency.toUpperCase());
 
@@ -189,6 +190,41 @@ export class UpbitClient implements BrokerClient {
       const qty = new Big(request.quantity);
       const total = price.times(qty);
 
+      if (total.lt(UPBIT_MIN_ORDER_NOTIONAL_KRW)) {
+        return {
+          broker: this.broker,
+          market: request.market,
+          symbol: request.symbol,
+          side: request.side,
+          orderType: request.orderType,
+          requestedQty: request.quantity,
+          requestedPrice: request.price ?? null,
+          status: 'SKIPPED',
+          dryRun,
+          message: `[SKIPPED] 최소 주문금액 미달 (추정 ${total.toFixed(0)} KRW < 5000 KRW)`,
+        };
+      }
+
+      try {
+        const availableKrw = await this.getAvailableBalance('KRW');
+        if (availableKrw.gt(0) && total.gt(availableKrw)) {
+          return {
+            broker: this.broker,
+            market: request.market,
+            symbol: request.symbol,
+            side: request.side,
+            orderType: request.orderType,
+            requestedQty: request.quantity,
+            requestedPrice: request.price ?? null,
+            status: 'SKIPPED',
+            dryRun,
+            message: `[SKIPPED] KRW 잔고 부족 (주문 ${total.toFixed(0)} KRW > 가용 ${availableKrw.toFixed(0)} KRW)`,
+          };
+        }
+      } catch {
+        // 잔고 조회 실패 시 기존 경로로 주문을 시도하고, 브로커 응답으로 최종 판정한다.
+      }
+
       params = {
         market: marketCode,
         side: 'bid',
@@ -200,7 +236,7 @@ export class UpbitClient implements BrokerClient {
       const sellCurrency = marketCodeToCurrency(marketCode);
 
       try {
-        const availableQty = await this.getAvailableSellQty(sellCurrency);
+        const availableQty = await this.getAvailableBalance(sellCurrency);
         if (availableQty.lte(0)) {
           return {
             broker: this.broker,
@@ -230,7 +266,7 @@ export class UpbitClient implements BrokerClient {
         });
         if (typeof currentPrice === 'number' && Number.isFinite(currentPrice) && currentPrice > 0) {
           const notional = sellQty.times(new Big(currentPrice));
-          if (notional.lt(UPBIT_MIN_SELL_NOTIONAL_KRW)) {
+          if (notional.lt(UPBIT_MIN_ORDER_NOTIONAL_KRW)) {
             return {
               broker: this.broker,
               market: request.market,
@@ -283,7 +319,7 @@ export class UpbitClient implements BrokerClient {
 
     if (!res.ok) {
       const msg = body.error?.message ?? text;
-      const nonActionableSellError = request.side === 'SELL' && isNonActionableSellError(msg);
+      const nonActionableOrderError = isNonActionableOrderError(msg);
       return {
         broker: this.broker,
         market: request.market,
@@ -292,9 +328,9 @@ export class UpbitClient implements BrokerClient {
         orderType: request.orderType,
         requestedQty: requestedQtyForResult,
         requestedPrice: request.price ?? null,
-        status: nonActionableSellError ? 'SKIPPED' : 'FAILED',
+        status: nonActionableOrderError ? 'SKIPPED' : 'FAILED',
         dryRun,
-        message: nonActionableSellError
+        message: nonActionableOrderError
           ? `[SKIPPED] ${msg}`
           : `Upbit 주문 실패(${res.status}): ${msg}`,
         raw: body,
