@@ -27,7 +27,32 @@ export type AutoRecoveryResult = {
 };
 
 function asBoolean(value: unknown): boolean {
-  return value === true;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value === 1;
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (
+      normalized === 'true' ||
+      normalized === 't' ||
+      normalized === '1' ||
+      normalized === 'yes' ||
+      normalized === 'y' ||
+      normalized === 'on'
+    ) {
+      return true;
+    }
+    if (
+      normalized === 'false' ||
+      normalized === 'f' ||
+      normalized === '0' ||
+      normalized === 'no' ||
+      normalized === 'n' ||
+      normalized === 'off'
+    ) {
+      return false;
+    }
+  }
+  return false;
 }
 
 function asNullableString(value: unknown): string | null {
@@ -62,17 +87,23 @@ function resolveTradingEnabled(row: GuardRow): boolean {
 }
 
 function resolveCooldownUntil(row: GuardRow): string | null {
-  return asNullableString(row.cooldown_until ?? row.token_cooldown_until);
+  const genericCooldown = asNullableString(row.cooldown_until);
+  if (genericCooldown) return genericCooldown;
+
+  return asNullableString(row.circuit_breaker_cooldown_until);
 }
 
-function buildGuardUpdate(row: GuardRow, patch: {
-  tradingEnabled?: boolean;
-  reason?: string | null;
-  cooldownUntil?: string | null;
-  errorCount?: number;
-  setLastErrorAt?: boolean;
-  setLastSuccessAt?: boolean;
-}): Record<string, unknown> {
+function buildGuardUpdate(
+  row: GuardRow,
+  patch: {
+    tradingEnabled?: boolean;
+    reason?: string | null;
+    cooldownUntil?: string | null;
+    errorCount?: number;
+    setLastErrorAt?: boolean;
+    setLastSuccessAt?: boolean;
+  },
+): Record<string, unknown> {
   const now = mustIso(DateTime.now());
   const out: Record<string, unknown> = {};
 
@@ -86,7 +117,9 @@ function buildGuardUpdate(row: GuardRow, patch: {
 
   if (patch.cooldownUntil !== undefined) {
     if (hasColumn(row, 'cooldown_until')) out.cooldown_until = patch.cooldownUntil;
-    if (hasColumn(row, 'token_cooldown_until')) out.token_cooldown_until = patch.cooldownUntil;
+    if (hasColumn(row, 'circuit_breaker_cooldown_until')) {
+      out.circuit_breaker_cooldown_until = patch.cooldownUntil;
+    }
   }
 
   if (patch.errorCount !== undefined && hasColumn(row, 'error_count')) {
@@ -139,7 +172,9 @@ export async function checkSystemGuard(): Promise<SystemGuardCheckResult> {
 
   const tradingEnabled = resolveTradingEnabled(row);
   const cooldownUntil = resolveCooldownUntil(row);
-  const reason = asNullableString(row.reason) ?? 'system_guard blocked';
+  const reason =
+    asNullableString(row.reason) ??
+    (cooldownUntil ? `system_guard blocked (cooldown until ${cooldownUntil})` : 'system_guard blocked');
   const errorCount = asNonNegativeInt(row.error_count);
 
   if (!tradingEnabled) {

@@ -329,6 +329,23 @@ export async function fetchAiUsageBySymbolInRange(params: {
 }
 
 export async function fetchSystemGuardTradingEnabled(): Promise<Nullable<boolean>> {
+  const asBooleanLike = (value: unknown): boolean => {
+    if (typeof value === 'boolean') return value;
+    if (typeof value === 'number') return value === 1;
+    if (typeof value === 'string') {
+      const normalized = value.trim().toLowerCase();
+      return (
+        normalized === 'true' ||
+        normalized === 't' ||
+        normalized === '1' ||
+        normalized === 'yes' ||
+        normalized === 'y' ||
+        normalized === 'on'
+      );
+    }
+    return false;
+  };
+
   const { data, error } = await supabase
     .from('system_guard')
     .select('trading_enabled')
@@ -337,7 +354,7 @@ export async function fetchSystemGuardTradingEnabled(): Promise<Nullable<boolean
 
   if (error) throw new Error(`system_guard 조회 실패: ${error.message}`);
   if (!data) return null;
-  return (data as { trading_enabled?: unknown }).trading_enabled === true;
+  return asBooleanLike((data as { trading_enabled?: unknown }).trading_enabled);
 }
 
 export type WorkerStatusSummary = {

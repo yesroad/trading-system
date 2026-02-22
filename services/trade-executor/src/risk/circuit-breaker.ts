@@ -730,18 +730,11 @@ async function setCooldown(cooldownUntil: string): Promise<void> {
   if (Object.prototype.hasOwnProperty.call(guardRecord, 'cooldown_until')) {
     patch.cooldown_until = cooldownUntil;
   }
-  if (Object.prototype.hasOwnProperty.call(guardRecord, 'token_cooldown_until')) {
-    patch.token_cooldown_until = cooldownUntil;
-  }
   if (Object.prototype.hasOwnProperty.call(guardRecord, 'circuit_breaker_cooldown_until')) {
     patch.circuit_breaker_cooldown_until = cooldownUntil;
   }
 
-  if (
-    patch.cooldown_until === undefined &&
-    patch.token_cooldown_until === undefined &&
-    patch.circuit_breaker_cooldown_until === undefined
-  ) {
+  if (patch.cooldown_until === undefined && patch.circuit_breaker_cooldown_until === undefined) {
     logger.warn('쿨다운 상태 저장 스킵: 지원되는 cooldown 컬럼 없음');
     return;
   }
@@ -788,7 +781,6 @@ export async function isInCooldown(): Promise<boolean> {
   const row = data as Record<string, unknown>;
   const cooldownRaw =
     (typeof row.cooldown_until === 'string' && row.cooldown_until) ||
-    (typeof row.token_cooldown_until === 'string' && row.token_cooldown_until) ||
     (typeof row.circuit_breaker_cooldown_until === 'string' &&
       row.circuit_breaker_cooldown_until) ||
     null;
