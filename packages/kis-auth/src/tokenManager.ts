@@ -34,6 +34,8 @@ export class TokenManager {
   private readonly SYSTEM_GUARD_ID = 1;
   private readonly TOKEN_EXPIRY_BUFFER_SEC = 30; // 만료 30초 전에 갱신
   private readonly COOLDOWN_MS = 60_000; // 60초 쿨다운
+  private readonly MAX_COOLDOWN_MS = 180_000; // 방어: 3분을 넘는 쿨다운은 비정상으로 간주
+  private readonly COOLDOWN_ERROR_FRESH_MS = 300_000; // 최근 5분 내 토큰 에러만 유효 쿨다운으로 인정
   private readonly serviceName: string;
 
   constructor(serviceName: string = 'kis-auth') {
@@ -66,9 +68,24 @@ export class TokenManager {
     const cooldownUntil = tokenData.token_cooldown_until
       ? parseIsoToMillis(tokenData.token_cooldown_until)
       : 0;
+    const lastErrorAt = tokenData.kis_token_last_error_at
+      ? parseIsoToMillis(tokenData.kis_token_last_error_at)
+      : 0;
     if (now < cooldownUntil) {
-      console.log(`[kis-auth] 토큰 쿨다운 중 (${Math.ceil((cooldownUntil - now) / 1000)}초 남음)`);
-      throw new TokenCooldownError(cooldownUntil);
+      const remainingMs = cooldownUntil - now;
+      const errorAgeMs = lastErrorAt > 0 ? now - lastErrorAt : Number.POSITIVE_INFINITY;
+      const hasFreshTokenError = errorAgeMs >= 0 && errorAgeMs <= this.COOLDOWN_ERROR_FRESH_MS;
+      const hasReasonableCooldown = remainingMs <= this.MAX_COOLDOWN_MS;
+
+      if (hasFreshTokenError && hasReasonableCooldown) {
+        console.log(`[kis-auth] 토큰 쿨다운 중 (${Math.ceil(remainingMs / 1000)}초 남음)`);
+        throw new TokenCooldownError(cooldownUntil);
+      }
+
+      console.warn(
+        `[kis-auth] 비정상 token_cooldown_until 감지 → 자동 해제 (remaining_ms=${remainingMs}, error_age_ms=${errorAgeMs})`,
+      );
+      await this.clearTokenCooldown();
     }
 
     // 3. 토큰 유효성 확인
@@ -197,6 +214,25 @@ export class TokenManager {
       console.error('[kis-auth] 토큰 에러 기록 실패:', error.message);
     } else {
       console.log(`[kis-auth] 토큰 발급 실패 기록 완료 (쿨다운: ${this.COOLDOWN_MS / 1000}초)`);
+    }
+  }
+
+  /**
+   * 비정상적으로 남은 token_cooldown_until을 정리한다.
+   */
+  private async clearTokenCooldown(): Promise<void> {
+    const nowIso = mustIso(DateTime.now());
+
+    const { error } = await supabase
+      .from('system_guard')
+      .update({
+        token_cooldown_until: null,
+        updated_at: nowIso,
+      })
+      .eq('id', this.SYSTEM_GUARD_ID);
+
+    if (error) {
+      console.error('[kis-auth] token_cooldown_until 해제 실패:', error.message);
     }
   }
 }
