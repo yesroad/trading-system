@@ -1,11 +1,13 @@
 import '@workspace/shared-utils/env-loader';
 import Big from 'big.js';
 import { DateTime } from 'luxon';
-import { createLogger, sleep } from '@workspace/shared-utils';
+import { createLogger, nowIso, serializeError, sleep } from '@workspace/shared-utils';
 import {
   countUnconsumedSignals,
   getUnconsumedSignals,
   markSignalConsumed,
+  upsertWorkerStatus,
+  type WorkerState,
 } from '@workspace/db-client';
 
 import { EXECUTE_MARKETS, marketToBroker, type Market } from './config/markets.js';
@@ -39,6 +41,38 @@ const EXECUTABLE_SIGNAL_TYPES = ['BUY', 'SELL'] as const;
 const BUY_SIGNAL_TYPES = ['BUY'] as const;
 const SELL_SIGNAL_TYPES = ['SELL'] as const;
 const CRYPTO_MIN_ORDER_NOTIONAL_KRW = new Big(5000);
+const TRADE_EXECUTOR_WORKER = 'trade-executor';
+
+function buildWorkerRunMode(): string {
+  const liveMode = TRADING_CONFIG.dryRun ? 'DRY_RUN' : 'LIVE';
+  const loopMode = TRADING_CONFIG.loopMode ? 'LOOP' : 'ONCE';
+  return `${liveMode}:${loopMode}:${TRADING_CONFIG.tradeExecutorRunMode}`;
+}
+
+async function reportWorkerStatus(
+  state: WorkerState,
+  message: string,
+  options?: { markSuccess?: boolean },
+): Promise<void> {
+  const eventAt = nowIso();
+  const lastSuccessPatch = options?.markSuccess ? { last_success_at: eventAt } : {};
+  try {
+    await upsertWorkerStatus({
+      service: TRADE_EXECUTOR_WORKER,
+      state,
+      run_mode: buildWorkerRunMode(),
+      message,
+      last_event_at: eventAt,
+      ...lastSuccessPatch,
+    });
+  } catch (error: unknown) {
+    logger.error('worker_status 업데이트 실패', {
+      state,
+      message,
+      error: serializeError(error),
+    });
+  }
+}
 
 function nowMinuteKey(): string {
   const iso = DateTime.now().toUTC().startOf('minute').toISO();
@@ -130,6 +164,7 @@ async function runMarketLoop(market: Market): Promise<void> {
   }
 
   marketRunning.set(market, true);
+  await reportWorkerStatus('running', `시장 루프 시작 (market=${market})`);
 
   try {
     // ========================================
@@ -137,6 +172,7 @@ async function runMarketLoop(market: Market): Promise<void> {
     // ========================================
     if (!isMarketOpen(market)) {
       logger.info('장시간 외 시장 루프 스킵', { market });
+      await reportWorkerStatus('skipped', `장시간 외 스킵 (market=${market})`);
       return;
     }
 
@@ -173,6 +209,10 @@ async function runMarketLoop(market: Market): Promise<void> {
         dedupeKey: `guard-blocked:${market}:${nowMinuteKey()}`,
         payload: { guards },
       });
+      await reportWorkerStatus(
+        'skipped',
+        `가드 차단 스킵 (market=${market}, reasons=${guards.reasons.join(' | ')})`,
+      );
       return;
     }
 
@@ -234,6 +274,9 @@ async function runMarketLoop(market: Market): Promise<void> {
         market,
         minConfidence: buyMinConfidence,
         signalTypes: [...EXECUTABLE_SIGNAL_TYPES],
+      });
+      await reportWorkerStatus('success', `미소비 신호 없음 (market=${market})`, {
+        markSuccess: true,
       });
       return;
     }
@@ -440,9 +483,15 @@ async function runMarketLoop(market: Market): Promise<void> {
       error: errorCount,
       dryRun: TRADING_CONFIG.dryRun,
     });
+    await reportWorkerStatus(
+      'success',
+      `시장 루프 완료 (market=${market}, executed=${executedCount}, rejected=${rejectedCount}, error=${errorCount})`,
+      { markSuccess: true },
+    );
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : String(e);
     logger.error('시장 루프 실패', { market, error: msg });
+    await reportWorkerStatus('failed', `시장 루프 실패 (market=${market}, error=${msg})`);
   } finally {
     marketRunning.set(market, false);
   }
@@ -451,6 +500,7 @@ async function runMarketLoop(market: Market): Promise<void> {
 export async function mainLoop(): Promise<void> {
   if (!TRADING_CONFIG.enabled) {
     logger.warn('TRADE_EXECUTOR_ENABLED=false, 루프 실행 중단');
+    await reportWorkerStatus('skipped', 'TRADE_EXECUTOR_ENABLED=false');
     return;
   }
 
@@ -533,6 +583,8 @@ async function startLoopMode(): Promise<void> {
 }
 
 async function main(): Promise<void> {
+  await reportWorkerStatus('running', 'trade-executor 부팅');
+
   logger.info('🚀 trade-executor 시작 (Phase 6 - Full Integration)', {
     enabled: TRADING_CONFIG.enabled,
     dryRun: TRADING_CONFIG.dryRun,
@@ -543,6 +595,7 @@ async function main(): Promise<void> {
   if (!TRADING_CONFIG.loopMode) {
     await mainLoop();
     await reconcileTradeCostsOnce();
+    await reportWorkerStatus('success', '단일 실행 완료', { markSuccess: true });
     return;
   }
 
@@ -550,6 +603,7 @@ async function main(): Promise<void> {
 }
 
 main().catch((e: unknown) => {
-  logger.error('trade-executor 치명적 오류', e);
+  logger.error('trade-executor 치명적 오류', { error: serializeError(e) });
+  void reportWorkerStatus('failed', `치명적 오류: ${e instanceof Error ? e.message : String(e)}`);
   process.exit(1);
 });
