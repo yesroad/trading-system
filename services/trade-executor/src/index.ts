@@ -6,6 +6,7 @@ import {
   countUnconsumedSignals,
   getUnconsumedSignals,
   markSignalConsumed,
+  insertTradeSignalDropEvent,
 } from '@workspace/db-client';
 
 import { EXECUTE_MARKETS, marketToBroker, type Market } from './config/markets.js';
@@ -57,7 +58,18 @@ type SignalDropReason =
   | 'SUPERSEDED_SIGNAL'
   | 'RISK_VALIDATION_FAILED'
   | 'CRYPTO_MIN_NOTIONAL'
-  | 'PROCESSING_ERROR';
+  | 'PROCESSING_ERROR'
+  | 'SYSTEM_GUARD'
+  | 'COOLDOWN_ACTIVE';
+
+function mapDropEventMarket(market: Market): 'CRYPTO' | 'KR' | 'US' {
+  if (market === 'KRX') return 'KR';
+  return market;
+}
+
+function toGuardDropReason(raw: string): SignalDropReason {
+  return raw.toUpperCase().includes('COOLDOWN') ? 'COOLDOWN_ACTIVE' : 'SYSTEM_GUARD';
+}
 
 function logSignalDropped(params: {
   market: Market;
@@ -72,6 +84,24 @@ function logSignalDropped(params: {
     signalId: params.signalId,
     symbol: params.symbol,
     detail: params.detail,
+  });
+
+  void insertTradeSignalDropEvent({
+    sourceService: 'trade-executor',
+    market: mapDropEventMarket(params.market),
+    signalId: params.signalId ?? null,
+    symbol: params.symbol ?? null,
+    reason: params.reason,
+    detail: params.detail ?? null,
+  }).catch((error: unknown) => {
+    logger.warn('신호 탈락 저장 실패', {
+      market: params.market,
+      reason: params.reason,
+      signalId: params.signalId,
+      symbol: params.symbol,
+      detail: params.detail,
+      error: error instanceof Error ? error.message : String(error),
+    });
   });
 }
 
@@ -161,6 +191,14 @@ async function runMarketLoop(market: Market): Promise<void> {
       logger.warn('가드 차단으로 시장 루프 스킵', {
         market,
         reasons: guards.reasons,
+      });
+
+      guards.reasons.forEach((guardReason) => {
+        logSignalDropped({
+          market,
+          reason: toGuardDropReason(guardReason),
+          detail: guardReason,
+        });
       });
 
       await enqueueNotificationEvent({

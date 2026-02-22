@@ -1,5 +1,7 @@
 import { NextResponse } from 'next/server';
 import { isAllowedEmail } from '@/lib/auth/allowed-emails';
+import { envOptionalServer } from '@/lib/env.server';
+import { resolvePublicUrl } from '@/lib/public-url';
 import { createSupabaseServerClient } from '@/lib/supabase/server';
 
 export const runtime = 'nodejs';
@@ -19,30 +21,38 @@ function toLoginErrorRedirect(origin: string, code: string): NextResponse {
 
 export async function GET(req: Request) {
   const reqUrl = new URL(req.url);
+  const publicOrigin = resolvePublicUrl({
+    candidates: [
+      envOptionalServer('NEXT_PUBLIC_APP_URL'),
+      envOptionalServer('NEXT_PUBLIC_PUBLIC_URL'),
+      envOptionalServer('PUBLIC_APP_URL'),
+    ],
+    fallback: reqUrl.origin,
+  });
   const code = reqUrl.searchParams.get('code');
   const oauthError = reqUrl.searchParams.get('error');
   const nextPath = normalizeNextPath(reqUrl.searchParams.get('next'));
 
   if (oauthError) {
-    return toLoginErrorRedirect(reqUrl.origin, 'oauth_error');
+    return toLoginErrorRedirect(publicOrigin, 'oauth_error');
   }
 
   if (!code) {
-    return toLoginErrorRedirect(reqUrl.origin, 'missing_code');
+    return toLoginErrorRedirect(publicOrigin, 'missing_code');
   }
 
   const supabase = await createSupabaseServerClient();
   const { error: exchangeError } = await supabase.auth.exchangeCodeForSession(code);
   if (exchangeError) {
-    return toLoginErrorRedirect(reqUrl.origin, 'exchange_failed');
+    return toLoginErrorRedirect(publicOrigin, 'exchange_failed');
   }
 
   const { data } = await supabase.auth.getUser();
   const email = data.user?.email ?? null;
   if (!data.user || !isAllowedEmail(email)) {
     await supabase.auth.signOut();
-    return toLoginErrorRedirect(reqUrl.origin, 'forbidden');
+    return toLoginErrorRedirect(publicOrigin, 'forbidden');
   }
 
-  return NextResponse.redirect(new URL(nextPath, reqUrl.origin));
+  return NextResponse.redirect(new URL(nextPath, publicOrigin));
 }

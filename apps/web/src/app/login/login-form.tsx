@@ -3,6 +3,7 @@
 import { useMemo, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { Button } from '@/components/ui/button';
+import { resolvePublicUrl } from '@/lib/public-url';
 import { createSupabaseBrowserClient } from '@/lib/supabase/client';
 
 interface LoginFormProps {
@@ -12,7 +13,11 @@ interface LoginFormProps {
 }
 
 function buildAppUrl(appUrl: string): string {
-  return appUrl.trim();
+  const runtimeOrigin = typeof window !== 'undefined' ? window.location.origin : undefined;
+  return resolvePublicUrl({
+    candidates: [appUrl, runtimeOrigin],
+    fallback: runtimeOrigin,
+  });
 }
 
 function normalizeNextPath(raw: string | null): string {
