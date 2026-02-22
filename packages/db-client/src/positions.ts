@@ -290,6 +290,17 @@ export async function syncPositionsSnapshot(params: {
     }
 
     if (current.qty === incoming.qty && current.avg_price === incoming.avg_price) {
+      // 값이 동일해도 스냅샷 신선도 유지를 위해 updated_at은 갱신한다.
+      await updatePositionWithOptionalUpdatedAt({
+        broker,
+        market,
+        symbol,
+        updateData: {
+          qty: incoming.qty,
+          avg_price: incoming.avg_price,
+        },
+      });
+      upserted += 1;
       continue;
     }
 

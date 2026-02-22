@@ -39,6 +39,18 @@ type SnapshotAgeResult = {
   maxAgeMinutes: number | null;
 };
 
+function resolveAccountCashMarkets(params: CircuitBreakerCheckParams): string[] {
+  const { broker, market } = params;
+  if (!market) return [];
+
+  if (broker === 'KIS') {
+    if (market === 'KRX') return ['KRX', 'KR'];
+    if (market === 'US') return ['US'];
+  }
+
+  return [market];
+}
+
 function isMissingColumnError(
   error: { code?: string; message?: string } | null,
   column: string,
@@ -403,16 +415,19 @@ async function loadAccountCashSnapshot(params: CircuitBreakerCheckParams): Promi
   rowCount: number;
 }> {
   const supabase = getSupabase();
-  const { broker, market } = params;
+  const { broker } = params;
+  const markets = resolveAccountCashMarkets(params);
 
   let query = supabase.from('account_cash').select('*').eq('broker', broker);
-  if (market) {
-    query = query.eq('market', market);
+  if (markets.length === 1) {
+    query = query.eq('market', markets[0]);
+  } else if (markets.length > 1) {
+    query = query.in('market', markets);
   }
 
   const { data, error } = await query;
   if (error) {
-    logger.error('계좌 현금 조회 실패', { broker, market, error });
+    logger.error('계좌 현금 조회 실패', { broker, markets, error });
     throw new Error(`계좌 현금 조회 실패: ${error.message}`);
   }
 
