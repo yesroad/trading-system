@@ -11,7 +11,9 @@ export async function loadOpenPositionSymbols(params: {
     const { data, error } = await supabase
       .from('positions')
       .select('symbol')
+      .eq('broker', 'KIS')
       .eq('market', params.market)
+      .gt('qty', 0)
       .limit(params.limit ?? 200);
 
     if (error) {

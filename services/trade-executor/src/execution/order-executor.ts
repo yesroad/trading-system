@@ -216,7 +216,19 @@ async function syncPositionOnFilledTrade(params: {
   const qty = toPositiveBig(params.qty);
   const price = toPositiveBig(params.price);
 
-  if (qty.lte(0) || price.lte(0)) {
+  if (qty.lte(0)) {
+    logger.warn('포지션 동기화 스킵: 체결 수량이 유효하지 않음', {
+      symbol: params.symbol,
+      broker: params.broker,
+      market: params.market,
+      side: params.side,
+      qty: params.qty,
+      price: params.price,
+    });
+    return;
+  }
+
+  if (params.side === 'BUY' && price.lte(0)) {
     logger.warn('포지션 동기화 스킵: 체결 수량/가격이 유효하지 않음', {
       symbol: params.symbol,
       broker: params.broker,
@@ -301,16 +313,18 @@ async function syncPositionOnFilledTrade(params: {
   const nextQty = currentQty.minus(qty);
 
   if (nextQty.lte(0)) {
-    const { error } = await supabase
-      .from('positions')
-      .delete()
-      .eq('broker', params.broker)
-      .eq('market', params.market)
-      .eq('symbol', params.symbol);
+    await updatePositionWithOptionalUpdatedAt({
+      supabase,
+      broker: params.broker,
+      market: params.market,
+      symbol: params.symbol,
+      side: 'SELL',
+      updateData: {
+        qty: '0',
+        avg_price: currentAvgPrice.toString(),
+      },
+    });
 
-    if (error) {
-      throw new Error(`포지션 삭제 실패(SELL): ${error.message}`);
-    }
     return;
   }
 

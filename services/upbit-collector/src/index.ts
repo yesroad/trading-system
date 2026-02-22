@@ -1,13 +1,21 @@
 import '@workspace/shared-utils/env-loader';
+import Big from 'big.js';
 import { requireEnv as env, sleep, nowIso, normalizeUtcIso } from '@workspace/shared-utils';
 import {
   upsertWorkerStatus,
   insertIngestionRun,
   loadCryptoPositions,
   upsertAccountCash,
+  syncPositionsSnapshot,
 } from '@workspace/db-client';
 import { DateTime } from 'luxon';
-import { fetchAllMarkets, fetchTickers, fetchMinuteCandles, fetchKRWBalance } from './api.js';
+import {
+  fetchAllMarkets,
+  fetchTickers,
+  fetchMinuteCandles,
+  fetchAccounts,
+  type UpbitAccount,
+} from './api.js';
 import { upsertUpbitCandles } from './db/db.js';
 import { loadSymbolUniverse } from './symbolUniverse.js';
 import { selectAutoCandidates } from './autoCandidates.js';
@@ -45,6 +53,54 @@ function normalizeCryptoSymbol(raw: string): { market: string; symbol: string } 
   }
 
   return { market: `KRW-${normalized}`, symbol: normalized };
+}
+
+function toPositiveBig(value: string | undefined): Big {
+  if (!value || value.trim().length === 0) return new Big(0);
+  try {
+    const parsed = new Big(value);
+    return parsed.gt(0) ? parsed : new Big(0);
+  } catch {
+    return new Big(0);
+  }
+}
+
+function buildUpbitSnapshot(accounts: UpbitAccount[]): {
+  krwAvailable: Big;
+  positions: Array<{
+    symbol: string;
+    qty: string;
+    avg_price: string;
+  }>;
+} {
+  let krwAvailable = new Big(0);
+  const positions: Array<{
+    symbol: string;
+    qty: string;
+    avg_price: string;
+  }> = [];
+
+  for (const account of accounts) {
+    const currency = account.currency.toUpperCase();
+    const balance = toPositiveBig(account.balance);
+    const locked = toPositiveBig(account.locked);
+    const available = balance.minus(locked);
+    const availableQty = available.gt(0) ? available : new Big(0);
+    const totalQty = balance.gt(0) ? balance : new Big(0);
+
+    if (currency === 'KRW') {
+      krwAvailable = availableQty;
+      continue;
+    }
+
+    positions.push({
+      symbol: `KRW-${currency}`,
+      qty: totalQty.toString(),
+      avg_price: toPositiveBig(account.avg_buy_price).toString(),
+    });
+  }
+
+  return { krwAvailable, positions };
 }
 
 function tryAddSelection(params: {
@@ -105,10 +161,12 @@ async function mainLoop(): Promise<void> {
 
       // 2) 우선순위 기반 타겟 선정 (데이터 수집용, 잔고 무관)
       if (needRescan || topMarkets.length === 0) {
-        // 2-1) KRW 잔액 조회
-        let krwBalance = 0;
+        // 2-1) 계좌/보유 종목 스냅샷 동기화
         try {
-          krwBalance = await fetchKRWBalance();
+          const accounts = await fetchAccounts();
+          const snapshot = buildUpbitSnapshot(accounts);
+          const krwBalance = Number(snapshot.krwAvailable.toString());
+
           console.log(`[업비트 수집기] KRW 잔액: ${Math.floor(krwBalance).toLocaleString()}원`);
 
           await upsertAccountCash({
@@ -118,9 +176,19 @@ async function mainLoop(): Promise<void> {
             cash_available: krwBalance,
             as_of: nowIso(),
           });
+
+          const syncResult = await syncPositionsSnapshot({
+            broker: 'UPBIT',
+            market: 'CRYPTO',
+            snapshot: snapshot.positions,
+          });
+
+          console.log(
+            `[업비트 수집기] 보유 포지션 동기화 완료: upsert=${syncResult.upserted}, zeroed=${syncResult.zeroed}, snapshot=${snapshot.positions.length}`,
+          );
         } catch (e: unknown) {
           const msg = e instanceof Error ? e.message : String(e);
-          console.error(`[업비트 수집기] KRW 잔액 조회 실패: ${msg}`);
+          console.error(`[업비트 수집기] 계좌/포지션 스냅샷 동기화 실패: ${msg}`);
         }
 
         // 2-2) 보유 코인 조회 (우선순위 1)

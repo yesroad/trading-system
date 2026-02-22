@@ -26,10 +26,11 @@
 import '@workspace/shared-utils/env-loader';
 import { DateTime } from 'luxon';
 import { env, envNumber, nowIso, type Nullable } from '@workspace/shared-utils';
+import { syncPositionsSnapshot, upsertAccountCash } from '@workspace/db-client';
 import { supabase } from './db/supabase.js';
 import { fetchYahooBars } from './fetchYahoo.js';
 import { upsertBars } from './db/db.js';
-import { loadAccountCash } from './accountCash.js';
+import { fetchOverseasAccountSnapshot } from './kis.js';
 import { loadEnabledUniverseSymbols } from './symbolUniverse.js';
 import { loadAutoUsSymbols } from './autoCandidates.js';
 import { loadOpenPositionSymbols } from './positions.js';
@@ -289,23 +290,39 @@ async function loadCash(): Promise<number | null> {
   cashRefreshRunning = true;
 
   try {
-    const row = await loadAccountCash({
-      broker: 'KIS',
-      market: 'US',
-      currency: 'USD',
-    });
+    const snapshot = await fetchOverseasAccountSnapshot();
+    if (snapshot.source === 'fallback-empty') {
+      console.warn('[yf-collector] 해외계좌 스냅샷 fallback-empty, positions 동기화 스킵');
+      return latestUsdCash;
+    }
 
-    const cash =
-      typeof row?.cash_available === 'number' && Number.isFinite(row.cash_available)
-        ? row.cash_available
-        : null;
-
-    if (cash !== null) {
-      latestUsdCash = cash;
-      console.log('[yf-collector] USD 현금 갱신', Math.floor(cash));
+    if (snapshot.cash !== null) {
+      latestUsdCash = snapshot.cash;
+      await upsertAccountCash({
+        broker: 'KIS',
+        market: 'US',
+        currency: 'USD',
+        cash_available: snapshot.cash,
+        as_of: nowIso(),
+      });
+      console.log('[yf-collector] USD 현금 갱신', Math.floor(snapshot.cash));
     } else {
       console.log('[yf-collector] USD 현금 갱신: 값 없음(null)');
     }
+
+    const syncResult = await syncPositionsSnapshot({
+      broker: 'KIS',
+      market: 'US',
+      snapshot: snapshot.positions.map((position) => ({
+        symbol: position.symbol,
+        qty: position.qty,
+        avg_price: position.avg_price,
+      })),
+    });
+
+    console.log(
+      `[yf-collector] 보유 포지션 동기화 완료: upsert=${syncResult.upserted}, zeroed=${syncResult.zeroed}, snapshot=${snapshot.positions.length}, source=${snapshot.source}`,
+    );
 
     return latestUsdCash;
   } catch (e) {

@@ -19,7 +19,8 @@
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.90.1",
-    "@workspace/shared-utils": "*"
+    "@workspace/shared-utils": "*",
+    "big.js": "^7.0.1"
   },
   "devDependencies": {
     "@workspace/eslint-config": "*",

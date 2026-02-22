@@ -52,9 +52,10 @@
 - 처리 대상 신호 타입: `BUY` / `SELL`
 - 각 신호 처리 순서:
   1. 리스크 검증 (`validateTradeRisk`)
-  2. ACE 로그 기록
-  3. 주문 실행 (`executeOrder`)
-  4. 신호 소비 처리 (`markSignalConsumed`)
+  2. (CRYPTO) 최소 주문금액 게이트 (주문금액 `< 5,000 KRW`면 주문/거래기록 없이 소비)
+  3. ACE 로그 기록
+  4. 주문 실행 (`executeOrder`)
+  5. 신호 소비 처리 (`markSignalConsumed`)
 - 리스크 검증 실패/주문 실패/예외 발생 시에도 신호는 소비 처리하여 무한 재시도를 방지한다.
 
 ## 6. 주문 수량 산정 (`executeOrders`)
@@ -110,6 +111,11 @@
 - 일일 P&L/Outcome 계산 시 수수료/세금을 차감한 순손익(net) 기준 사용
 - Outcome 추적은 체결가(`price>0`)가 확정된 청산 거래만 집계한다.
 - `SKIPPED` 주문은 `trades.status='simulated'`로 기록되어 실패율 집계 노이즈를 줄인다.
+
+### positions 보관 정책
+
+- 포지션은 `SELL`로 전량 청산 시 row를 삭제하지 않고 `qty=0`으로 유지한다.
+- 조회/집계는 `qty > 0` 조건으로 현재 보유 포지션만 사용한다.
 
 ## 9. system_guard 상태 전이
 
