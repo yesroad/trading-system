@@ -1,4 +1,9 @@
 import { getSupabase } from './client.js';
+import {
+  markAiAnalysisIdCompatible,
+  resolveAiAnalysisIdForInsert,
+  shouldRetryWithoutAiAnalysisId,
+} from './ai-analysis-id.js';
 
 type Market = 'CRYPTO' | 'KRX' | 'US';
 
@@ -33,9 +38,14 @@ export async function logSignalGenerationFailure(params: {
   errorDetails?: Record<string, unknown>;
 }): Promise<void> {
   const supabase = getSupabase();
+  const aiAnalysisId = resolveAiAnalysisIdForInsert(
+    'signal_generation_failures',
+    params.aiAnalysisId,
+  );
+  let insertedWithAiAnalysisId = aiAnalysisId !== null;
 
-  const { error } = await supabase.from('signal_generation_failures').insert({
-    ai_analysis_id: params.aiAnalysisId ?? null,
+  let { error } = await supabase.from('signal_generation_failures').insert({
+    ai_analysis_id: aiAnalysisId,
     symbol: params.symbol,
     market: params.market,
     failure_reason: params.failureReason,
@@ -43,8 +53,32 @@ export async function logSignalGenerationFailure(params: {
     error_details: params.errorDetails ?? null,
   });
 
+  if (
+    error &&
+    shouldRetryWithoutAiAnalysisId({
+      target: 'signal_generation_failures',
+      aiAnalysisId: params.aiAnalysisId,
+      errorMessage: error.message,
+    })
+  ) {
+    insertedWithAiAnalysisId = false;
+    const retry = await supabase.from('signal_generation_failures').insert({
+      ai_analysis_id: null,
+      symbol: params.symbol,
+      market: params.market,
+      failure_reason: params.failureReason,
+      failure_type: params.failureType,
+      error_details: params.errorDetails ?? null,
+    });
+    error = retry.error;
+  }
+
   if (error) {
     throw new Error(`신호 생성 실패 기록 오류: ${error.message}`);
+  }
+
+  if (insertedWithAiAnalysisId) {
+    markAiAnalysisIdCompatible('signal_generation_failures');
   }
 }
 

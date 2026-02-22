@@ -20,6 +20,18 @@ vi.mock('@workspace/shared-utils', () => ({
     debug: vi.fn(),
   }),
   nowIso: () => '2026-02-22T00:00:00.000Z',
+  serializeError: (error: unknown) => {
+    if (error instanceof Error) {
+      return {
+        name: error.name,
+        message: error.message,
+        stack: error.stack,
+      };
+    }
+    return {
+      message: String(error),
+    };
+  },
 }));
 
 import { insertTradingSignal } from '@workspace/db-client';
