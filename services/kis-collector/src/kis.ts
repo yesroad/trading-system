@@ -70,6 +70,11 @@ export async function fetchKrxPrice(code: string) {
 }
 
 type KisBalanceResponse = {
+  output1?: Array<{
+    pdno?: string; // 종목코드
+    hldg_qty?: string; // 보유수량
+    pchs_avg_pric?: string; // 평균매입단가
+  }>;
   output2?: Array<{
     dnca_tot_amt?: string; // 예수금
   }>;
@@ -78,34 +83,63 @@ type KisBalanceResponse = {
   msg1?: string;
 };
 
+export type KisPositionSnapshot = {
+  symbol: string;
+  qty: string;
+  avg_price: string;
+};
+
+export type KisAccountSnapshot = {
+  cash: Nullable<number>;
+  positions: KisPositionSnapshot[];
+};
+
+// 계좌 스냅샷 캐시 (60초)
+let cachedSnapshot: Nullable<{ value: KisAccountSnapshot; fetchedAt: number }> = null;
+
+function toNonNegativeBig(value: string | undefined): Big {
+  if (!value || value.trim().length === 0) return new Big(0);
+  try {
+    const parsed = new Big(value.replaceAll(',', '').trim());
+    return parsed.gte(0) ? parsed : new Big(0);
+  } catch {
+    return new Big(0);
+  }
+}
+
+function parsePositions(rows: KisBalanceResponse['output1']): KisPositionSnapshot[] {
+  if (!rows || rows.length === 0) return [];
+
+  const positions: KisPositionSnapshot[] = [];
+  for (const row of rows) {
+    const symbol = row.pdno?.trim();
+    if (!symbol) continue;
+
+    positions.push({
+      symbol,
+      qty: toNonNegativeBig(row.hldg_qty).toString(),
+      avg_price: toNonNegativeBig(row.pchs_avg_pric).toString(),
+    });
+  }
+
+  return positions;
+}
+
 /**
- * 예수금 조회 (KIS API)
- *
- * 엔드포인트: /uapi/domestic-stock/v1/trading/inquire-balance
- * - 응답: output2[0].dnca_tot_amt (예수금)
- * - 60초 캐싱
- * - 실패 시: 캐시 있으면 캐시 사용, 없으면 null
+ * 계좌 스냅샷 조회 (예수금 + 보유 종목)
+ * - 60초 캐시
+ * - 실패 시 캐시 fallback
  */
-export async function fetchAccountBalance(): Promise<Nullable<number>> {
+export async function fetchAccountSnapshot(): Promise<KisAccountSnapshot> {
   const now = DateTime.now().toMillis();
 
-  // 캐시 유효성 확인 (60초 이내)
-  if (cachedBalance && now - cachedBalance.fetchedAt < BALANCE_CACHE_MS) {
-    console.log(
-      '[kis-collector] 예수금 조회 (캐시):',
-      Math.floor(cachedBalance.value).toLocaleString(),
-      'KRW',
-    );
-    return cachedBalance.value;
+  if (cachedSnapshot && now - cachedSnapshot.fetchedAt < BALANCE_CACHE_MS) {
+    return cachedSnapshot.value;
   }
 
   try {
     const token = await tokenManager.getToken();
-
-    // 환경별 tr_id (실전: TTTC8434R, 모의: VTTC8434R)
     const trId = `${KIS_TR_PREFIX}TTC8434R`;
-
-    console.log(`[kis-collector] 예수금 조회 시작 | tr_id: ${trId}`);
 
     const url = new URL(`${KIS_BASE_URL}/uapi/domestic-stock/v1/trading/inquire-balance`);
     url.searchParams.set('CANO', KIS_ACCOUNT_NO);
@@ -132,57 +166,53 @@ export async function fetchAccountBalance(): Promise<Nullable<number>> {
 
     if (!res.ok) {
       const text = await res.text();
-      console.error(`[kis-collector] 예수금 조회 실패: ${res.status} | tr_id: ${trId}`, text);
-      // 실패 시 캐시 사용
-      return cachedBalance?.value ?? null;
+      console.error(`[kis-collector] 계좌 스냅샷 조회 실패: ${res.status} | tr_id: ${trId}`, text);
+      return cachedSnapshot?.value ?? { cash: null, positions: [] };
     }
 
     const json = (await res.json()) as KisBalanceResponse;
-
-    // rt_cd="1"이면 에러
     if (json.rt_cd === '1') {
       const errMsg = json.msg1 || json.msg_cd || 'unknown error';
       console.error(
-        `[kis-collector] 예수금 조회 오류: ${json.msg_cd} - ${errMsg} | tr_id: ${trId}`,
+        `[kis-collector] 계좌 스냅샷 조회 오류: ${json.msg_cd} - ${errMsg} | tr_id: ${trId}`,
       );
-      // 실패 시 캐시 사용
-      return cachedBalance?.value ?? null;
+      return cachedSnapshot?.value ?? { cash: null, positions: [] };
     }
 
-    const balanceStr = json.output2?.[0]?.dnca_tot_amt;
-    if (!balanceStr) {
-      console.error('[kis-collector] 예수금 응답 형식 오류:', json);
-      // 실패 시 캐시 사용
-      return cachedBalance?.value ?? null;
+    const cashBig = toNonNegativeBig(json.output2?.[0]?.dnca_tot_amt);
+    const cashNumber = Number(cashBig.toString());
+    const cash = Number.isFinite(cashNumber) ? cashNumber : null;
+    const positions = parsePositions(json.output1);
+    const snapshot: KisAccountSnapshot = { cash, positions };
+
+    cachedSnapshot = {
+      value: snapshot,
+      fetchedAt: now,
+    };
+
+    if (cash !== null) {
+      console.log('[kis-collector] ✅ 예수금 조회 성공:', Math.floor(cash).toLocaleString(), 'KRW');
     }
 
-    let balance: number;
-    try {
-      const bigBalance = new Big(balanceStr.replaceAll(',', '').trim());
-      balance = Number(bigBalance.toString());
-    } catch {
-      console.error('[kis-collector] 예수금 파싱 실패:', balanceStr);
-      // 실패 시 캐시 사용
-      return cachedBalance?.value ?? null;
-    }
-    if (!Number.isFinite(balance)) {
-      console.error('[kis-collector] 예수금 파싱 실패:', balanceStr);
-      // 실패 시 캐시 사용
-      return cachedBalance?.value ?? null;
-    }
-
-    // 캐시 갱신
-    cachedBalance = { value: balance, fetchedAt: now };
-
-    console.log(
-      '[kis-collector] ✅ 예수금 조회 성공:',
-      Math.floor(balance).toLocaleString(),
-      'KRW',
-    );
-    return balance;
+    return snapshot;
   } catch (e) {
-    console.error('[kis-collector] 예수금 조회 예외:', e);
-    // 실패 시 캐시 사용
-    return cachedBalance?.value ?? null;
+    console.error('[kis-collector] 계좌 스냅샷 조회 예외:', e);
+    return cachedSnapshot?.value ?? { cash: null, positions: [] };
   }
+}
+
+/**
+ * 예수금 조회 (KIS API)
+ *
+ * 엔드포인트: /uapi/domestic-stock/v1/trading/inquire-balance
+ * - 응답: output2[0].dnca_tot_amt (예수금)
+ * - 60초 캐싱
+ * - 실패 시: 캐시 있으면 캐시 사용, 없으면 null
+ */
+export async function fetchAccountBalance(): Promise<Nullable<number>> {
+  const snapshot = await fetchAccountSnapshot();
+  if (snapshot.cash !== null) {
+    cachedBalance = { value: snapshot.cash, fetchedAt: DateTime.now().toMillis() };
+  }
+  return snapshot.cash;
 }

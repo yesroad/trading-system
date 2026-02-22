@@ -6,6 +6,9 @@ import { nowIso } from '@workspace/shared-utils';
 export type Snapshot = {
   generatedAt: string; // ISO
   market: Market;
+  positions: {
+    openSymbols: string[];
+  };
   services: {
     required: string[]; // 이 시장에서 봐야 하는 워커 목록
     workers: WorkerStatusRow[];
@@ -47,6 +50,42 @@ function getMarketDeps(market: Market): { services: string[]; jobs: string[] } {
     services: ['upbit-collector', 'ai-analyzer', 'trade-executor'],
     jobs: ['upbit-candle'],
   };
+}
+
+function getPositionFilter(market: Market): { broker: string; markets: string[] } {
+  if (market === Market.KRX) {
+    return { broker: 'KIS', markets: ['KR', 'KRX'] };
+  }
+
+  if (market === Market.US) {
+    return { broker: 'KIS', markets: ['US'] };
+  }
+
+  return { broker: 'UPBIT', markets: ['CRYPTO'] };
+}
+
+async function fetchOpenPositionSymbols(market: Market, limit: number): Promise<string[]> {
+  const { broker, markets } = getPositionFilter(market);
+  const { data, error } = await supabase
+    .from('positions')
+    .select('symbol')
+    .eq('broker', broker)
+    .in('market', markets)
+    .gt('qty', 0)
+    .limit(limit);
+
+  if (error) {
+    console.log(`[AI] positions 조회 스킵: ${error.message}`);
+    return [];
+  }
+
+  if (!Array.isArray(data)) return [];
+
+  return uniqueStrings(
+    data
+      .map((row) => (typeof row.symbol === 'string' ? row.symbol.trim() : ''))
+      .filter((symbol) => symbol.length > 0),
+  );
 }
 
 async function fetchWorkersByServices(services: string[]): Promise<WorkerStatusRow[]> {
@@ -144,6 +183,7 @@ export async function collectSnapshot(market: Market): Promise<Snapshot> {
     fetchRecentIngestionRuns(jobs, 50),
     fetchRecentAiResults(market, 30),
   ]);
+  const openPositionSymbols = await fetchOpenPositionSymbols(market, 200);
 
   const { latestCreatedAt, latestSymbols } = extractLatestAiInfo(recentAi);
 
@@ -154,6 +194,9 @@ export async function collectSnapshot(market: Market): Promise<Snapshot> {
   return {
     generatedAt,
     market,
+    positions: {
+      openSymbols: openPositionSymbols,
+    },
     services: {
       required: services,
       workers,

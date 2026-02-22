@@ -36,6 +36,7 @@ const clients = {
 
 const marketRunning = new Map<Market, boolean>();
 const EXECUTABLE_SIGNAL_TYPES = ['BUY', 'SELL'] as const;
+const CRYPTO_MIN_ORDER_NOTIONAL_KRW = new Big(5000);
 
 function nowMinuteKey(): string {
   const iso = DateTime.now().toUTC().startOf('minute').toISO();
@@ -53,6 +54,7 @@ type SignalDropReason =
   | 'INVALID_SIGNAL_TYPE'
   | 'SUPERSEDED_SIGNAL'
   | 'RISK_VALIDATION_FAILED'
+  | 'CRYPTO_MIN_NOTIONAL'
   | 'PROCESSING_ERROR';
 
 function logSignalDropped(params: {
@@ -301,6 +303,23 @@ async function runMarketLoop(market: Market): Promise<void> {
           positionSize: riskValidation.positionSize.toString(),
           positionValue: riskValidation.positionValue.toString(),
         });
+
+        if (signal.market === 'CRYPTO') {
+          const orderNotional = riskValidation.positionSize.times(new Big(signal.entry_price));
+          if (orderNotional.lt(CRYPTO_MIN_ORDER_NOTIONAL_KRW)) {
+            logSignalDropped({
+              market,
+              reason: 'CRYPTO_MIN_NOTIONAL',
+              signalId: signal.id,
+              symbol: signal.symbol,
+              detail: `orderNotional=${orderNotional.toFixed(0)} KRW < 5000 KRW`,
+            });
+
+            rejectedCount++;
+            await markSignalConsumed(signal.id);
+            continue;
+          }
+        }
 
         // 4-2. ✨ ACE 로그 생성 (Phase 5)
         const aceLogId = await logACEEntry({

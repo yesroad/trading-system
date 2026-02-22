@@ -5,8 +5,8 @@
 import '@workspace/shared-utils/env-loader';
 import { DateTime } from 'luxon';
 import { requireEnv as env, createBackoff, nowIso, type Nullable } from '@workspace/shared-utils';
-import { upsertAccountCash, upsertWorkerStatus } from '@workspace/db-client';
-import { fetchKrxPrice, fetchAccountBalance, TokenCooldownError } from './kis.js';
+import { syncPositionsSnapshot, upsertAccountCash, upsertWorkerStatus } from '@workspace/db-client';
+import { fetchKrxPrice, fetchAccountSnapshot, TokenCooldownError } from './kis.js';
 import { insertTick } from './insertTick.js';
 import { bumpErrorCount, getSystemGuard, setTradingEnabled } from './systemGuard.js';
 import { loadActiveKisKrxSymbols, TrackedSymbol } from './trackedSymbols.js';
@@ -198,16 +198,31 @@ async function refreshSymbols() {
 // 예수금 조회 함수
 async function checkAccountBalance() {
   try {
-    const balance = await fetchAccountBalance();
-    if (balance !== null) {
+    const snapshot = await fetchAccountSnapshot();
+
+    if (snapshot.cash !== null) {
       await upsertAccountCash({
         broker: 'KIS',
         market: 'KR',
         currency: 'KRW',
-        cash_available: balance,
+        cash_available: snapshot.cash,
         as_of: nowIso(),
       });
     }
+
+    const syncResult = await syncPositionsSnapshot({
+      broker: 'KIS',
+      market: 'KRX',
+      snapshot: snapshot.positions.map((position) => ({
+        symbol: position.symbol,
+        qty: position.qty,
+        avg_price: position.avg_price,
+      })),
+    });
+
+    console.log(
+      `[kis-collector] 보유 포지션 동기화 완료: upsert=${syncResult.upserted}, zeroed=${syncResult.zeroed}, snapshot=${snapshot.positions.length}`,
+    );
   } catch (e) {
     // 토큰 쿨다운 에러는 조용히 스킵 (1분간 요청 스킵, 다음 주기에 자동 재시도)
     if (e instanceof TokenCooldownError) {
