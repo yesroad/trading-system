@@ -36,6 +36,8 @@ const clients = {
 
 const marketRunning = new Map<Market, boolean>();
 const EXECUTABLE_SIGNAL_TYPES = ['BUY', 'SELL'] as const;
+const BUY_SIGNAL_TYPES = ['BUY'] as const;
+const SELL_SIGNAL_TYPES = ['SELL'] as const;
 const CRYPTO_MIN_ORDER_NOTIONAL_KRW = new Big(5000);
 
 function nowMinuteKey(): string {
@@ -177,24 +179,45 @@ async function runMarketLoop(market: Market): Promise<void> {
     // ========================================
     // 3. ✨ 미소비 신호 조회 (NEW)
     // ========================================
-    const minConfidence = TRADING_CONFIG.minConfidence;
-    const totalBuySellSignals = await countUnconsumedSignals({
-      market,
-      signalTypes: [...EXECUTABLE_SIGNAL_TYPES],
-    });
-    const signals = await getUnconsumedSignals({
-      market,
-      minConfidence,
-      signalTypes: [...EXECUTABLE_SIGNAL_TYPES],
-    });
-    const confidenceFilteredCount = Math.max(0, totalBuySellSignals - signals.length);
+    const buyMinConfidence = TRADING_CONFIG.minConfidence;
+    const [totalBuySignals, totalSellSignals, buySignals, sellSignals] = await Promise.all([
+      countUnconsumedSignals({
+        market,
+        signalTypes: [...BUY_SIGNAL_TYPES],
+      }),
+      countUnconsumedSignals({
+        market,
+        signalTypes: [...SELL_SIGNAL_TYPES],
+      }),
+      getUnconsumedSignals({
+        market,
+        minConfidence: buyMinConfidence,
+        signalTypes: [...BUY_SIGNAL_TYPES],
+      }),
+      getUnconsumedSignals({
+        market,
+        signalTypes: [...SELL_SIGNAL_TYPES],
+      }),
+    ]);
+
+    const signals = [...buySignals, ...sellSignals].sort((left, right) =>
+      right.created_at.localeCompare(left.created_at),
+    );
+
+    const totalBuySellSignals = totalBuySignals + totalSellSignals;
+    const confidenceFilteredCount = Math.max(0, totalBuySignals - buySignals.length);
 
     logger.info('신호 게이트 결과', {
       market,
       signalTypes: [...EXECUTABLE_SIGNAL_TYPES],
-      minConfidence,
+      minConfidence: buyMinConfidence,
+      buyMinConfidence,
+      totalBuySignals,
+      totalSellSignals,
       totalBuySellSignals,
       passedSignals: signals.length,
+      passedBuySignals: buySignals.length,
+      passedSellSignals: sellSignals.length,
       confidenceFilteredCount,
     });
 
@@ -202,14 +225,14 @@ async function runMarketLoop(market: Market): Promise<void> {
       logSignalDropped({
         market,
         reason: 'CONFIDENCE_FILTERED',
-        detail: `minConfidence=${minConfidence}, filtered=${confidenceFilteredCount}`,
+        detail: `buyMinConfidence=${buyMinConfidence}, filtered=${confidenceFilteredCount}`,
       });
     }
 
     if (signals.length === 0) {
       logger.info('실행 가능한 미소비 신호 없음', {
         market,
-        minConfidence,
+        minConfidence: buyMinConfidence,
         signalTypes: [...EXECUTABLE_SIGNAL_TYPES],
       });
       return;

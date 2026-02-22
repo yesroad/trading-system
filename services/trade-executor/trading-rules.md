@@ -44,7 +44,8 @@
   - `consumed_at IS NULL`
   - `market = 현재 루프 시장`
   - `signal_type IN (BUY, SELL)`
-  - `confidence >= MIN_CONFIDENCE` (`TRADING_CONFIG.minConfidence`)
+  - `BUY`: `confidence >= MIN_CONFIDENCE` (`TRADING_CONFIG.minConfidence`, 기본 0.58)
+  - `SELL`: 신뢰도 필터 미적용(보유 포지션 청산 우선)
 - 정렬: `created_at DESC`
 
 ## 5. 신호 처리 규칙

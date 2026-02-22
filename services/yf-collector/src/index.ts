@@ -54,8 +54,9 @@ const AUTO_CANDIDATE_LIMIT = 50;
 // 현금 부족 판정 시 버퍼(수수료/호가 변동 대비)
 const CASH_BUFFER_RATIO = 0.98;
 
-// 예수금 갱신 주기
-const CASH_REFRESH_MS = 60_000;
+// 예수금 갱신 주기 (기본 3분, 최소 1분)
+const cashRefreshMs = envNumber('YF_CASH_REFRESH_MS', 180_000) ?? 180_000;
+const CASH_REFRESH_MS = Math.max(60_000, Math.floor(cashRefreshMs));
 
 // RPS 제한 (Yahoo Finance는 비공식 API이므로 보수적으로)
 const YF_RPS = Math.floor(envNumber('YF_RPS', 2) ?? 2);
