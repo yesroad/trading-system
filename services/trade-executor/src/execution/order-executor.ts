@@ -1,5 +1,5 @@
 import Big from 'big.js';
-import { createLogger, nowIso } from '@workspace/shared-utils';
+import { createLogger, nowIso, serializeError } from '@workspace/shared-utils';
 import { getSupabase } from '@workspace/db-client';
 import type { KISClient } from '../brokers/kis/client.js';
 import type { UpbitClient } from '../brokers/upbit/client.js';
@@ -19,11 +19,144 @@ type TradeCostInfo = {
   source: 'BROKER' | 'UNAVAILABLE';
 };
 
+type PositionBasePayload = {
+  broker: string;
+  market: string;
+  symbol: string;
+  qty: string;
+  avg_price: string;
+};
+
 function isMissingCostColumnsError(error: InsertError | null): boolean {
   if (!error) return false;
   if (error.code === 'PGRST204' || error.code === '42703') return true;
   const message = error.message ?? '';
   return message.includes('fee_amount') || message.includes('tax_amount');
+}
+
+function isMissingColumnError(error: InsertError | null, column: string): boolean {
+  if (!error) return false;
+  const message = error.message ?? '';
+  const isMissingColumnCode = error.code === 'PGRST204' || error.code === '42703';
+  return (
+    message.includes(column) &&
+    (isMissingColumnCode || message.includes('schema cache') || message.includes('column'))
+  );
+}
+
+function isMissingPositionTimestampColumnError(error: InsertError | null): boolean {
+  return isMissingColumnError(error, 'created_at') || isMissingColumnError(error, 'updated_at');
+}
+
+async function updatePositionWithOptionalUpdatedAt(params: {
+  supabase: ReturnType<typeof getSupabase>;
+  broker: string;
+  market: string;
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  updateData: {
+    qty: string;
+    avg_price: string;
+  };
+}): Promise<void> {
+  const { supabase, broker, market, symbol, side, updateData } = params;
+
+  let { error } = await supabase
+    .from('positions')
+    .update({
+      ...updateData,
+      updated_at: nowIso(),
+    })
+    .eq('broker', broker)
+    .eq('market', market)
+    .eq('symbol', symbol);
+
+  if (error && isMissingColumnError(error, 'updated_at')) {
+    logger.warn('positions updated_at 컬럼 없음 - updated_at 제외 재시도', {
+      symbol,
+      broker,
+      market,
+      side,
+      error: error.message,
+    });
+
+    const retry = await supabase
+      .from('positions')
+      .update(updateData)
+      .eq('broker', broker)
+      .eq('market', market)
+      .eq('symbol', symbol);
+
+    error = retry.error;
+  }
+
+  if (error) {
+    throw new Error(`포지션 업데이트 실패(${side}): ${error.message}`);
+  }
+}
+
+async function insertPositionWithOptionalTimestamps(params: {
+  supabase: ReturnType<typeof getSupabase>;
+  payload: PositionBasePayload;
+  side: 'BUY' | 'SELL';
+}): Promise<void> {
+  const { supabase, payload, side } = params;
+  const attempts: Array<{
+    name:
+      | 'with_created_at_updated_at'
+      | 'with_created_at_only'
+      | 'with_updated_at_only'
+      | 'without_timestamps';
+    data: PositionBasePayload & {
+      created_at?: string;
+      updated_at?: string;
+    };
+  }> = [
+    {
+      name: 'with_created_at_updated_at',
+      data: { ...payload, created_at: nowIso(), updated_at: nowIso() },
+    },
+    {
+      name: 'with_created_at_only',
+      data: { ...payload, created_at: nowIso() },
+    },
+    {
+      name: 'with_updated_at_only',
+      data: { ...payload, updated_at: nowIso() },
+    },
+    {
+      name: 'without_timestamps',
+      data: payload,
+    },
+  ];
+
+  let lastError: InsertError | null = null;
+
+  for (let index = 0; index < attempts.length; index += 1) {
+    const attempt = attempts[index];
+    const { error } = await supabase.from('positions').insert(attempt.data);
+    if (!error) {
+      return;
+    }
+
+    lastError = error;
+    const hasNextAttempt = index < attempts.length - 1;
+    if (!hasNextAttempt || !isMissingPositionTimestampColumnError(error)) {
+      break;
+    }
+
+    logger.warn('positions 타임스탬프 컬럼 불일치 - 대체 payload 재시도', {
+      symbol: payload.symbol,
+      broker: payload.broker,
+      market: payload.market,
+      side,
+      failedAttempt: attempt.name,
+      nextAttempt: attempts[index + 1]?.name,
+      error: error.message,
+    });
+  }
+
+  throw new Error(`포지션 생성 실패(BUY): ${lastError?.message ?? 'unknown error'}`);
 }
 
 function toAmountString(value: string | undefined): string {
@@ -117,34 +250,39 @@ async function syncPositionOnFilledTrade(params: {
     const nextAvgPrice = nextQty.gt(0) ? currentCost.plus(buyCost).div(nextQty) : new Big(0);
 
     if (existing) {
-      const { error } = await supabase
-        .from('positions')
-        .update({
+      await updatePositionWithOptionalUpdatedAt({
+        supabase,
+        broker: params.broker,
+        market: params.market,
+        symbol: params.symbol,
+        side: 'BUY',
+        updateData: {
           qty: nextQty.toString(),
           avg_price: nextAvgPrice.toString(),
-          updated_at: nowIso(),
-        })
-        .eq('broker', params.broker)
-        .eq('market', params.market)
-        .eq('symbol', params.symbol);
-
-      if (error) {
-        throw new Error(`포지션 업데이트 실패(BUY): ${error.message}`);
-      }
+        },
+      });
     } else {
-      const { error } = await supabase.from('positions').insert({
+      await insertPositionWithOptionalTimestamps({
+        supabase,
+        side: 'BUY',
+        payload: {
+          broker: params.broker,
+          market: params.market,
+          symbol: params.symbol,
+          qty: nextQty.toString(),
+          avg_price: nextAvgPrice.toString(),
+        },
+      });
+
+      const payload = {
         broker: params.broker,
         market: params.market,
         symbol: params.symbol,
         qty: nextQty.toString(),
         avg_price: nextAvgPrice.toString(),
-        created_at: nowIso(),
-        updated_at: nowIso(),
-      });
+      };
 
-      if (error) {
-        throw new Error(`포지션 생성 실패(BUY): ${error.message}`);
-      }
+      logger.debug('포지션 생성 완료', payload);
     }
 
     return;
@@ -176,20 +314,17 @@ async function syncPositionOnFilledTrade(params: {
     return;
   }
 
-  const { error } = await supabase
-    .from('positions')
-    .update({
+  await updatePositionWithOptionalUpdatedAt({
+    supabase,
+    broker: params.broker,
+    market: params.market,
+    symbol: params.symbol,
+    side: 'SELL',
+    updateData: {
       qty: nextQty.toString(),
       avg_price: currentAvgPrice.toString(),
-      updated_at: nowIso(),
-    })
-    .eq('broker', params.broker)
-    .eq('market', params.market)
-    .eq('symbol', params.symbol);
-
-  if (error) {
-    throw new Error(`포지션 업데이트 실패(SELL): ${error.message}`);
-  }
+    },
+  });
 }
 
 /**
@@ -263,7 +398,11 @@ export async function executeOrder(
     // 4. trades 테이블에 저장
     let tradeId: string | undefined;
 
-    if (orderResult.status === 'SUCCESS' || orderResult.dryRun) {
+    if (
+      orderResult.status === 'SUCCESS' ||
+      orderResult.status === 'SKIPPED' ||
+      orderResult.dryRun
+    ) {
       const executedPrice = orderResult.executedPrice ?? orderResult.requestedPrice ?? '0';
       const costs = resolveTradeCosts(orderResult);
 
@@ -276,6 +415,7 @@ export async function executeOrder(
         price: executedPrice,
         orderId: orderResult.orderId,
         status: orderResult.status === 'SUCCESS' ? 'filled' : 'simulated',
+        error: orderResult.status === 'SKIPPED' ? orderResult.message : undefined,
         dryRun: orderResult.dryRun,
         aceLogId,
         feeAmount: costs.feeAmount,
@@ -305,7 +445,7 @@ export async function executeOrder(
             broker,
             market,
             side,
-            error: syncError instanceof Error ? syncError.message : String(syncError),
+            error: serializeError(syncError),
           });
         });
       }
@@ -337,12 +477,17 @@ export async function executeOrder(
 
     // 5. OrderExecutionResult 반환
     return {
-      success: orderResult.status === 'SUCCESS',
+      success: orderResult.status === 'SUCCESS' || orderResult.status === 'SKIPPED',
+      skipped: orderResult.status === 'SKIPPED',
+      skipReason: orderResult.status === 'SKIPPED' ? orderResult.message : undefined,
       tradeId,
       orderId: orderResult.orderId,
       executedPrice: orderResult.executedPrice ?? orderResult.requestedPrice ?? undefined,
-      executedQty: orderResult.executedQty ?? orderResult.requestedQty,
-      error: orderResult.status !== 'SUCCESS' ? orderResult.message : undefined,
+      executedQty:
+        orderResult.status === 'SUCCESS'
+          ? (orderResult.executedQty ?? orderResult.requestedQty)
+          : undefined,
+      error: orderResult.status === 'FAILED' ? orderResult.message : undefined,
       dryRun: orderResult.dryRun,
     };
   } catch (error) {

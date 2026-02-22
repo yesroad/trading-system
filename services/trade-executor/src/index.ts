@@ -330,15 +330,26 @@ async function runMarketLoop(market: Market): Promise<void> {
         );
 
         if (orderResult.success) {
-          logger.info('주문 실행 성공', {
-            signalId: signal.id,
-            symbol: signal.symbol,
-            tradeId: orderResult.tradeId,
-            orderId: orderResult.orderId,
-            executedPrice: orderResult.executedPrice,
-            dryRun: orderResult.dryRun,
-          });
-          executedCount++;
+          if (orderResult.skipped) {
+            logger.info('주문 스킵', {
+              signalId: signal.id,
+              symbol: signal.symbol,
+              reason: orderResult.skipReason,
+              tradeId: orderResult.tradeId,
+              dryRun: orderResult.dryRun,
+            });
+            rejectedCount++;
+          } else {
+            logger.info('주문 실행 성공', {
+              signalId: signal.id,
+              symbol: signal.symbol,
+              tradeId: orderResult.tradeId,
+              orderId: orderResult.orderId,
+              executedPrice: orderResult.executedPrice,
+              dryRun: orderResult.dryRun,
+            });
+            executedCount++;
+          }
         } else {
           logger.error('주문 실행 실패', {
             signalId: signal.id,

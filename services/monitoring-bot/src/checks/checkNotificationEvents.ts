@@ -255,6 +255,63 @@ function levelEmoji(level: 'INFO' | 'WARNING' | 'ERROR'): string {
   return '✅';
 }
 
+function normalizeSymbolToken(raw: unknown): Nullable<string> {
+  if (typeof raw !== 'string') return null;
+
+  const cleaned = raw
+    .trim()
+    .replace(/^[-*•\s]+/, '')
+    .replace(/[,\s]+$/, '')
+    .toUpperCase();
+
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+function parseLiquidationSymbolsFromMessage(message: string): string[] {
+  const normalizedMessage = message.trim();
+  if (!normalizedMessage) return [];
+
+  const matched = normalizedMessage.match(/청산\s*실패\s*:?\s*(.+)$/);
+  if (!matched || !matched[1]) return [];
+
+  return matched[1]
+    .split(/[,\n]/)
+    .map((item) => normalizeSymbolToken(item))
+    .filter((item): item is string => Boolean(item));
+}
+
+function extractLiquidationFailedSymbols(
+  row: NotificationEventRow,
+  payload: Record<string, unknown>,
+): string[] {
+  const symbolsFromPayload = Array.isArray(payload.failedSymbols)
+    ? payload.failedSymbols
+        .map((item) => normalizeSymbolToken(item))
+        .filter((item): item is string => Boolean(item))
+    : [];
+
+  const merged = symbolsFromPayload.length > 0 ? symbolsFromPayload : parseLiquidationSymbolsFromMessage(row.message);
+  if (merged.length === 0) return [];
+
+  return [...new Set(merged)];
+}
+
+function formatLiquidationSymbolLabel(
+  catalogMap: Map<string, SymbolCatalogRow>,
+  market: 'KRX' | 'US' | 'CRYPTO' | 'GLOBAL',
+  symbol: string,
+): string {
+  const display = resolveSymbolDisplay(catalogMap, market, symbol);
+  if (display !== symbol) return display;
+
+  if (market === 'CRYPTO' && symbol.includes('-')) {
+    const coin = symbol.split('-')[1];
+    if (coin) return coin;
+  }
+
+  return symbol;
+}
+
 function toAlertMarket(
   market: 'KRX' | 'US' | 'CRYPTO' | 'GLOBAL',
 ): AlertEvent['market'] {
@@ -266,14 +323,9 @@ function buildLiquidationAlertKey(
   row: NotificationEventRow,
   payload: Record<string, unknown>,
 ): string {
-  const rawFailed = payload.failedSymbols;
-  if (Array.isArray(rawFailed)) {
-    const symbols = rawFailed
-      .map((item) => (typeof item === 'string' ? item.trim().toUpperCase() : ''))
-      .filter(Boolean);
-    if (symbols.length > 0) {
-      return symbols.sort().join(',');
-    }
+  const failedSymbols = extractLiquidationFailedSymbols(row, payload);
+  if (failedSymbols.length > 0) {
+    return [...failedSymbols].sort().join(',');
   }
 
   const normalizedMessage = row.message
@@ -352,13 +404,23 @@ function formatExternalNotification(
   }
 
   if (eventType === 'LIQUIDATION') {
+    const failedSymbols = extractLiquidationFailedSymbols(row, payload);
     const lines = [
       `${env.ALERT_PREFIX} ⚠️ 긴급 청산`,
       `- 시장: ${marketLabel(market)}`,
-      `- 내용: ${row.message}`,
-      `- 시간: ${occurredAtLabel} (KST)`,
     ];
-    if (symbol) lines.splice(2, 0, `- 종목: ${symbolLabel}`);
+
+    if (failedSymbols.length > 0) {
+      lines.push('- 내용 (청산 실패):');
+      for (const failedSymbol of failedSymbols) {
+        lines.push(`  - ${formatLiquidationSymbolLabel(catalogMap, market, failedSymbol)}`);
+      }
+    } else {
+      lines.push(`- 내용: ${row.message}`);
+      if (symbol) lines.splice(2, 0, `- 종목: ${symbolLabel}`);
+    }
+
+    lines.push(`- 시간: ${occurredAtLabel} (KST)`);
     return lines.join('\n');
   }
 
@@ -380,15 +442,25 @@ async function buildSymbolCatalog(
   for (const row of rows) {
     const payload = resolveEventPayload(row);
     const symbol = pickSymbolFromPayload(payload);
-    if (!symbol) continue;
-
     const market = pickMarketFromPayload(row, payload);
     if (market === 'GLOBAL') continue;
 
-    pairs.push({
-      market,
-      symbol,
-    });
+    if (symbol) {
+      pairs.push({
+        market,
+        symbol,
+      });
+    }
+
+    if (toEventType(row) === 'LIQUIDATION') {
+      const failedSymbols = extractLiquidationFailedSymbols(row, payload);
+      for (const failedSymbol of failedSymbols) {
+        pairs.push({
+          market,
+          symbol: failedSymbol,
+        });
+      }
+    }
   }
 
   if (pairs.length === 0) return new Map<string, SymbolCatalogRow>();

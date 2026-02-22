@@ -12,6 +12,12 @@ type UpbitTickerRow = {
   trade_price?: number;
 };
 
+type UpbitAccountRow = {
+  currency?: string;
+  balance?: string;
+  locked?: string;
+};
+
 type UpbitOrderResponse = {
   uuid?: string;
   error?: {
@@ -19,6 +25,8 @@ type UpbitOrderResponse = {
     message?: string;
   };
 };
+
+const UPBIT_MIN_SELL_NOTIONAL_KRW = new Big(5000);
 
 function createAuthToken(payloadParams?: Record<string, string>): string {
   const accessKey = requireEnv('UPBIT_ACCESS_KEY');
@@ -40,8 +48,75 @@ function createAuthToken(payloadParams?: Record<string, string>): string {
   return jwt.sign(payload, secretKey);
 }
 
+function normalizeMarketCode(symbol: string): string {
+  return symbol.startsWith('KRW-') ? symbol : `KRW-${symbol}`;
+}
+
+function marketCodeToCurrency(marketCode: string): string {
+  return marketCode.startsWith('KRW-') ? marketCode.slice(4) : marketCode;
+}
+
+function parsePositiveOrZero(value: string | undefined): Big {
+  if (!value || value.trim().length === 0) return new Big(0);
+  try {
+    const parsed = new Big(value);
+    return parsed.gt(0) ? parsed : new Big(0);
+  } catch {
+    return new Big(0);
+  }
+}
+
+function isNonActionableSellError(message: string): boolean {
+  const normalized = message.replace(/\s+/g, '').toLowerCase();
+  return (
+    normalized.includes('주문가능한최소금액') ||
+    normalized.includes('최소금액은5000krw') ||
+    normalized.includes('최소주문금액') ||
+    normalized.includes('다음마켓에없는종목') ||
+    normalized.includes('주문가능한금액(') ||
+    normalized.includes('주문가능한금액이부족') ||
+    normalized.includes('잔고가부족') ||
+    normalized.includes('insufficientbalance') ||
+    normalized.includes('insufficientfunds') ||
+    normalized.includes('minimumordernotional') ||
+    normalized.includes('minimumorderamount') ||
+    normalized.includes('marketnotfound')
+  );
+}
+
 export class UpbitClient implements BrokerClient {
   public readonly broker = 'UPBIT' as const;
+
+  private async fetchAccounts(): Promise<UpbitAccountRow[]> {
+    const token = createAuthToken();
+    const res = await fetch(`${BASE_URL}/accounts`, {
+      method: 'GET',
+      headers: {
+        accept: 'application/json',
+        authorization: `Bearer ${token}`,
+      },
+    });
+
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`Upbit 잔고 조회 실패(${res.status}): ${text}`);
+    }
+
+    const body = (await res.json()) as unknown;
+    return Array.isArray(body) ? (body as UpbitAccountRow[]) : [];
+  }
+
+  private async getAvailableSellQty(currency: string): Promise<Big> {
+    const accounts = await this.fetchAccounts();
+    const account = accounts.find((row) => row.currency?.toUpperCase() === currency.toUpperCase());
+
+    if (!account) return new Big(0);
+
+    const balance = parsePositiveOrZero(account.balance);
+    const locked = parsePositiveOrZero(account.locked);
+    const available = balance.minus(locked);
+    return available.gt(0) ? available : new Big(0);
+  }
 
   async getCurrentPrice(params: {
     market: OrderRequest['market'];
@@ -49,7 +124,7 @@ export class UpbitClient implements BrokerClient {
   }): Promise<number | null> {
     if (params.market !== 'CRYPTO') return null;
 
-    const marketCode = params.symbol.startsWith('KRW-') ? params.symbol : `KRW-${params.symbol}`;
+    const marketCode = normalizeMarketCode(params.symbol);
 
     const res = await fetch(`${BASE_URL}/ticker?markets=${encodeURIComponent(marketCode)}`, {
       method: 'GET',
@@ -103,7 +178,8 @@ export class UpbitClient implements BrokerClient {
       };
     }
 
-    const marketCode = request.symbol.startsWith('KRW-') ? request.symbol : `KRW-${request.symbol}`;
+    const marketCode = normalizeMarketCode(request.symbol);
+    let requestedQtyForResult = request.quantity;
 
     let params: Record<string, string>;
 
@@ -120,12 +196,67 @@ export class UpbitClient implements BrokerClient {
         price: total.toString(),
       };
     } else {
+      let sellQty = new Big(request.quantity);
+      const sellCurrency = marketCodeToCurrency(marketCode);
+
+      try {
+        const availableQty = await this.getAvailableSellQty(sellCurrency);
+        if (availableQty.lte(0)) {
+          return {
+            broker: this.broker,
+            market: request.market,
+            symbol: request.symbol,
+            side: request.side,
+            orderType: request.orderType,
+            requestedQty: request.quantity,
+            requestedPrice: request.price ?? null,
+            status: 'SKIPPED',
+            dryRun,
+            message: `[SKIPPED] 보유 수량 없음 (${sellCurrency})`,
+          };
+        }
+
+        if (sellQty.gt(availableQty)) {
+          sellQty = availableQty;
+        }
+      } catch {
+        // 잔고 조회 실패 시 기존 경로로 주문을 시도하고, 브로커 응답으로 최종 판정한다.
+      }
+
+      try {
+        const currentPrice = await this.getCurrentPrice({
+          market: request.market,
+          symbol: marketCode,
+        });
+        if (typeof currentPrice === 'number' && Number.isFinite(currentPrice) && currentPrice > 0) {
+          const notional = sellQty.times(new Big(currentPrice));
+          if (notional.lt(UPBIT_MIN_SELL_NOTIONAL_KRW)) {
+            return {
+              broker: this.broker,
+              market: request.market,
+              symbol: request.symbol,
+              side: request.side,
+              orderType: request.orderType,
+              requestedQty: sellQty.toString(),
+              requestedPrice: request.price ?? null,
+              status: 'SKIPPED',
+              dryRun,
+              message: `[SKIPPED] 최소 주문금액 미달 (추정 ${notional.toFixed(0)} KRW < 5000 KRW)`,
+            };
+          }
+        }
+      } catch {
+        // 현재가 조회 실패 시 주문 가능 여부를 API 응답으로 최종 판정한다.
+      }
+
+      requestedQtyForResult = sellQty.toString();
+
       // 시장가 매도: ord_type=market, volume=수량
       params = {
         market: marketCode,
         side: 'ask',
         ord_type: 'market',
-        volume: new Big(request.quantity).toString(),
+        volume: sellQty.toString(),
       };
     }
 
@@ -152,17 +283,20 @@ export class UpbitClient implements BrokerClient {
 
     if (!res.ok) {
       const msg = body.error?.message ?? text;
+      const nonActionableSellError = request.side === 'SELL' && isNonActionableSellError(msg);
       return {
         broker: this.broker,
         market: request.market,
         symbol: request.symbol,
         side: request.side,
         orderType: request.orderType,
-        requestedQty: request.quantity,
+        requestedQty: requestedQtyForResult,
         requestedPrice: request.price ?? null,
-        status: 'FAILED',
+        status: nonActionableSellError ? 'SKIPPED' : 'FAILED',
         dryRun,
-        message: `Upbit 주문 실패(${res.status}): ${msg}`,
+        message: nonActionableSellError
+          ? `[SKIPPED] ${msg}`
+          : `Upbit 주문 실패(${res.status}): ${msg}`,
         raw: body,
       };
     }
@@ -190,7 +324,7 @@ export class UpbitClient implements BrokerClient {
       symbol: request.symbol,
       side: request.side,
       orderType: request.orderType,
-      requestedQty: request.quantity,
+      requestedQty: requestedQtyForResult,
       requestedPrice: request.price ?? null,
       status: 'SUCCESS',
       dryRun,
