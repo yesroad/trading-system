@@ -80,6 +80,84 @@ function resolveTradeCost(row: TradeRow, kind: 'fee' | 'tax'): Big {
   return resolveCostFromMetadata(row.metadata, metadataKey);
 }
 
+type InventoryState = {
+  qty: Big;
+  cost: Big;
+};
+
+function getInventoryKey(row: TradeRow): string {
+  const broker = String(row.broker ?? 'UNKNOWN');
+  const market = String(row.market ?? 'UNKNOWN');
+  const symbol = String(row.symbol ?? 'UNKNOWN');
+  return `${broker}:${market}:${symbol}`;
+}
+
+export function calculateRealizedPnLFromTrades(trades: TradeRow[]): {
+  realizedPnL: Big;
+  unmatchedSellCount: number;
+} {
+  const inventory = new Map<string, InventoryState>();
+  let realizedPnL = new Big(0);
+  let unmatchedSellCount = 0;
+
+  for (const trade of trades) {
+    const side = String(trade.side ?? '').toUpperCase();
+    const quantity = parseBigAmount(trade.qty);
+    const unitPrice = parseBigAmount(trade.price);
+
+    if ((side !== 'BUY' && side !== 'SELL') || quantity.lte(0) || unitPrice.lte(0)) {
+      continue;
+    }
+
+    const key = getInventoryKey(trade);
+    const value = quantity.times(unitPrice);
+    const feeAmount = resolveTradeCost(trade, 'fee');
+    const taxAmount = resolveTradeCost(trade, 'tax');
+
+    if (side === 'BUY') {
+      const state = inventory.get(key) ?? { qty: new Big(0), cost: new Big(0) };
+      state.qty = state.qty.plus(quantity);
+      state.cost = state.cost.plus(value).plus(feeAmount).plus(taxAmount);
+      inventory.set(key, state);
+      continue;
+    }
+
+    const state = inventory.get(key);
+    if (!state || state.qty.lte(0) || state.cost.lte(0)) {
+      unmatchedSellCount++;
+      continue;
+    }
+
+    const matchedQty = quantity.lte(state.qty) ? quantity : state.qty;
+    if (matchedQty.lte(0)) {
+      unmatchedSellCount++;
+      continue;
+    }
+
+    const matchedRatio = matchedQty.div(quantity);
+    const netSellProceeds = value.minus(feeAmount).minus(taxAmount).times(matchedRatio);
+    const avgCostPerUnit = state.cost.div(state.qty);
+    const matchedCost = avgCostPerUnit.times(matchedQty);
+
+    realizedPnL = realizedPnL.plus(netSellProceeds.minus(matchedCost));
+
+    state.qty = state.qty.minus(matchedQty);
+    state.cost = state.cost.minus(matchedCost);
+
+    if (state.qty.lte(0) || state.cost.lte(0)) {
+      inventory.delete(key);
+    } else {
+      inventory.set(key, state);
+    }
+
+    if (quantity.gt(matchedQty)) {
+      unmatchedSellCount++;
+    }
+  }
+
+  return { realizedPnL, unmatchedSellCount };
+}
+
 /**
  * 일일 실현 손익 계산
  *
@@ -92,7 +170,7 @@ async function calculateRealizedPnL(broker?: Broker): Promise<Big> {
   const supabase = getSupabase();
 
   // 오늘 00:00 UTC
-  const todayStart = DateTime.now().startOf('day').toISO();
+  const todayStart = DateTime.now().toUTC().startOf('day').toISO();
 
   if (!todayStart) {
     throw new Error('날짜 변환 실패');
@@ -102,7 +180,9 @@ async function calculateRealizedPnL(broker?: Broker): Promise<Big> {
     .from('trades')
     .select('*')
     .gte('executed_at', todayStart)
-    .eq('status', 'filled');
+    .eq('status', 'filled')
+    .order('executed_at', { ascending: true })
+    .order('id', { ascending: true });
 
   if (broker) {
     query = query.eq('broker', broker);
@@ -115,33 +195,17 @@ async function calculateRealizedPnL(broker?: Broker): Promise<Big> {
     throw new Error(`거래 내역 조회 실패: ${error.message}`);
   }
 
-  // 간단한 P&L 계산 (매수 - 매도)
-  // 수수료/세금을 포함한 실현 손익 계산
-  let totalBuyCost = new Big(0);
-  let totalSellProceeds = new Big(0);
+  const tradeRows = (data ?? []) as TradeRow[];
+  const { realizedPnL, unmatchedSellCount } = calculateRealizedPnLFromTrades(tradeRows);
 
-  for (const rawTrade of data || []) {
-    const trade = rawTrade as TradeRow;
-    const side = String(trade.side ?? '').toUpperCase();
-    const quantity = parseBigAmount(trade.qty);
-    const unitPrice = parseBigAmount(trade.price);
-
-    if ((side !== 'BUY' && side !== 'SELL') || quantity.lte(0) || unitPrice.lte(0)) {
-      continue;
-    }
-
-    const value = quantity.times(unitPrice);
-    const feeAmount = resolveTradeCost(trade, 'fee');
-    const taxAmount = resolveTradeCost(trade, 'tax');
-
-    if (side === 'BUY') {
-      totalBuyCost = totalBuyCost.plus(value).plus(feeAmount).plus(taxAmount);
-    } else {
-      totalSellProceeds = totalSellProceeds.plus(value).minus(feeAmount).minus(taxAmount);
-    }
+  if (unmatchedSellCount > 0) {
+    logger.warn('기초 보유분 원가 미확정으로 일부 SELL 실현손익 제외', {
+      broker,
+      unmatchedSellCount,
+    });
   }
 
-  return totalSellProceeds.minus(totalBuyCost);
+  return realizedPnL;
 }
 
 /**

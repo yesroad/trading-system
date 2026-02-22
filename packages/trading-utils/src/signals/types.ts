@@ -178,8 +178,8 @@ export interface GeneratedSignal {
  * 신호 생성 파라미터
  */
 export interface SignalGenerationParams {
-  /** AI 분석 ID */
-  aiAnalysisId: string;
+  /** AI 분석 ID (UUID 연동 가능할 때만 사용) */
+  aiAnalysisId?: string;
   /** 심볼 */
   symbol: string;
   /** 시장 */

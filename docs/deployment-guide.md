@@ -215,7 +215,10 @@ node dist/cli.js portfolio-signal \
 - `portfolio-signal` 코인 심볼 기본값: `KRW-BTC,KRW-ETH,KRW-XRP,KRW-SOL,KRW-ADA`
 - `upbit-collector` 수집 대상 선정은 KRW 잔고와 무관하게 수행 (신호용 캔들 신선도 보장)
 - 심볼 MA 필터는 코인만 `MA20`으로 완화 적용
+- `ai-analyzer`는 `ai_analysis_results.id`가 UUID 형식이 아닐 때 신호 연동 ID를 자동 생략해 UUID 타입 충돌을 방지
 - `db-client`는 `ai_analysis_id` 타입 불일치 감지 시 자동으로 `null` 저장으로 전환해 신호 저장 중단을 방지
+- `trade-executor`는 동일 심볼 미소비 신호가 여러 건일 경우 최신 1건만 실행하고 구버전 신호는 자동 소비 처리
+- 서킷 브레이커 실현손익은 매도 체결 기준으로 계산되며, 미청산 매수는 미실현손익으로만 반영
 - 캔들 신선도 체크:
   - 코인(upbit): 최신 캔들 36시간 이내
   - 주식(kis/yf): 최신 캔들 96시간 이내

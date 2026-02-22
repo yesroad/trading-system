@@ -471,7 +471,7 @@ export async function generateSignalFromAIAnalysisWithDiagnostics(
       confidence: finalConfidence,
       reason,
       indicators,
-      ai_analysis_id: params.aiAnalysisId,
+      ai_analysis_id: params.aiAnalysisId ?? null,
       created_at: nowIso(),
     };
 

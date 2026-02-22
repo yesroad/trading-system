@@ -1,10 +1,11 @@
-import { createLogger } from '@workspace/shared-utils';
+import { createLogger, isUuid } from '@workspace/shared-utils';
 
 type AiAnalysisIdTarget = 'trading_signals' | 'signal_generation_failures';
 type CompatibilityMode = 'unknown' | 'compatible' | 'incompatible';
 
 const logger = createLogger('db-client:ai-analysis-id');
 const compatibilityByTarget: Partial<Record<AiAnalysisIdTarget, CompatibilityMode>> = {};
+const nonUuidObservedByTarget: Partial<Record<AiAnalysisIdTarget, boolean>> = {};
 
 function isAiAnalysisIdTypeError(message: string): boolean {
   return /invalid input syntax for type (uuid|bigint|integer|numeric)/i.test(message);
@@ -24,6 +25,18 @@ export function resolveAiAnalysisIdForInsert(
 ): string | null {
   if (!aiAnalysisId) return null;
   if (getMode(target) === 'incompatible') return null;
+
+  if (target === 'trading_signals' && !isUuid(aiAnalysisId)) {
+    if (!nonUuidObservedByTarget[target]) {
+      nonUuidObservedByTarget[target] = true;
+      logger.warn('ai_analysis_id가 UUID 형식이 아니어서 연동을 건너뜁니다', {
+        target,
+        aiAnalysisId,
+      });
+    }
+    return null;
+  }
+
   return aiAnalysisId;
 }
 

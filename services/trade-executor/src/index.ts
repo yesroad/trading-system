@@ -50,6 +50,7 @@ function getMarketIntervalMs(market: Market): number {
 type SignalDropReason =
   | 'CONFIDENCE_FILTERED'
   | 'INVALID_SIGNAL_TYPE'
+  | 'SUPERSEDED_SIGNAL'
   | 'RISK_VALIDATION_FAILED'
   | 'PROCESSING_ERROR';
 
@@ -216,6 +217,38 @@ async function runMarketLoop(market: Market): Promise<void> {
       count: signals.length,
     });
 
+    // 동일 심볼의 오래된 신호는 최신 신호에 의해 대체 처리
+    const latestSignals: typeof signals = [];
+    const seenSymbolKeys = new Set<string>();
+    let supersededSignals = 0;
+
+    for (const signal of latestSignals) {
+      const symbolKey = `${signal.market}:${signal.symbol}`;
+      if (seenSymbolKeys.has(symbolKey)) {
+        supersededSignals++;
+        logSignalDropped({
+          market,
+          reason: 'SUPERSEDED_SIGNAL',
+          signalId: signal.id,
+          symbol: signal.symbol,
+          detail: '동일 심볼 최신 신호가 이미 존재',
+        });
+        await markSignalConsumed(signal.id);
+        continue;
+      }
+
+      seenSymbolKeys.add(symbolKey);
+      latestSignals.push(signal);
+    }
+
+    if (supersededSignals > 0) {
+      logger.info('동일 심볼 구버전 신호 정리 완료', {
+        market,
+        supersededSignals,
+        remainingSignals: latestSignals.length,
+      });
+    }
+
     // ========================================
     // 4. ✨ 각 신호에 대해 처리 (NEW)
     // ========================================
@@ -356,7 +389,7 @@ async function runMarketLoop(market: Market): Promise<void> {
 
     logger.info('시장 루프 완료', {
       market,
-      signals: signals.length,
+      signals: latestSignals.length,
       executed: executedCount,
       rejected: rejectedCount,
       error: errorCount,
