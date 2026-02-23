@@ -42,6 +42,14 @@ function timeframeToMinuteUnit(tf: string): number {
   return unit;
 }
 
+function parseIntervalMs(value: string | undefined, fallbackMs: number, minMs: number): number {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return fallbackMs;
+  }
+  return Math.max(minMs, Math.floor(parsed));
+}
+
 function normalizeCryptoSymbol(raw: string): { market: string; symbol: string } | null {
   const normalized = raw.trim().toUpperCase();
   if (normalized.length === 0) return null;
@@ -126,9 +134,10 @@ async function mainLoop(): Promise<void> {
   const timeframe = env('UPBIT_TIMEFRAME') || '1m';
   const unit = timeframeToMinuteUnit(timeframe);
   const topN = Number(env('UPBIT_TOP_N') || '30');
-  const scanInterval = Number(env('UPBIT_SCAN_INTERVAL_MS') || '60000');
+  const scanInterval = parseIntervalMs(env('UPBIT_SCAN_INTERVAL_MS'), 30_000, 10_000);
   const candleLimit = Number(env('UPBIT_CANDLE_LIMIT') || '3');
-  const loopInterval = Number(env('LOOP_INTERVAL_MS') || '10000');
+  const loopInterval = parseIntervalMs(env('UPBIT_LOOP_INTERVAL_MS'), 20_000, 5_000);
+  const requestDelayMs = parseIntervalMs(env('UPBIT_REQUEST_DELAY_MS'), 120, 0);
 
   let cachedAllKrwMarkets: string[] = [];
   let lastScanAt = 0;
@@ -314,7 +323,7 @@ async function mainLoop(): Promise<void> {
         insertedTotal += inserted;
 
         // 요청 간 간격(부하/레이트리밋 완화)
-        await sleep(120);
+        await sleep(requestDelayMs);
       }
 
       const finishedAt = nowIso();
