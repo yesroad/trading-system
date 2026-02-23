@@ -123,7 +123,7 @@ module.exports = {
     },
 
     // ──────────────────────────────────────────────────────────
-    // 7. Portfolio Signal — 신호 생성 (30분 주기, UTC 기준)
+    // 7. Portfolio Signal — 신호 생성 (10분 주기, UTC 기준)
     //    --no-dry-run: trading_signals DB INSERT 활성화
     // ──────────────────────────────────────────────────────────
     {
@@ -143,7 +143,7 @@ module.exports = {
         '--no-dry-run',
       ].join(' '),
       instances: 1,
-      cron_restart: '*/30 * * * *', // 30분마다 실행 (UTC)
+      cron_restart: '*/10 * * * *', // 10분마다 실행 (UTC)
       autorestart: false,
       watch: false,
       time: true,

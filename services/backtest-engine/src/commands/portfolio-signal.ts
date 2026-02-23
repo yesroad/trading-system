@@ -56,6 +56,43 @@ const CANDLE_FRESHNESS_HOURS_BY_SOURCE: Record<'upbit' | 'kis' | 'yf', number> =
   yf: 96,
 };
 
+function normalizeSymbolInput(raw: string): string | null {
+  const normalized = raw.trim().toUpperCase();
+  return normalized.length > 0 ? normalized : null;
+}
+
+function dedupeSymbols(rawSymbols: string[]): string[] {
+  const seen = new Set<string>();
+  const symbols: string[] = [];
+
+  for (const raw of rawSymbols) {
+    const normalized = normalizeSymbolInput(raw);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    symbols.push(normalized);
+  }
+
+  return symbols;
+}
+
+async function loadOpenPositionSymbols(limit = 200): Promise<string[]> {
+  const supabase = getSupabase();
+  const { data, error } = await supabase
+    .from('positions')
+    .select('symbol')
+    .gt('qty', 0)
+    .order('updated_at', { ascending: false })
+    .limit(limit);
+
+  if (error) {
+    logger.warn('보유 포지션 심볼 로드 실패', { error });
+    return [];
+  }
+
+  if (!data || data.length === 0) return [];
+  return dedupeSymbols(data.map((row) => String(row.symbol ?? '')));
+}
+
 /**
  * 포트폴리오 단위 실전 신호 생성
  *
@@ -65,14 +102,22 @@ const CANDLE_FRESHNESS_HOURS_BY_SOURCE: Record<'upbit' | 'kis' | 'yf', number> =
  * 4. 신호 콘솔 출력 + trading_signals INSERT (dry-run 아닌 경우)
  */
 export async function runPortfolioSignal(options: PortfolioSignalOptions): Promise<void> {
+  const requestedSymbols = dedupeSymbols(options.symbols);
+  const openPositionSymbols = await loadOpenPositionSymbols();
+  const symbols = dedupeSymbols([...requestedSymbols, ...openPositionSymbols]);
+  const requestedSet = new Set(requestedSymbols);
+  const addedByPositions = symbols.filter((symbol) => !requestedSet.has(symbol));
+
   const today = DateTime.now().toISODate() ?? '';
   const endDate = DateTime.now().toISO()!;
   const startDate = DateTime.now().minus({ days: options.lookbackDays }).toISO()!;
+  const symbolPreview = symbols.slice(0, 15).join(', ');
 
   console.log('\n' + '='.repeat(60));
   console.log('포트폴리오 실전 신호 생성');
   console.log('='.repeat(60));
-  console.log(`심볼: ${options.symbols.join(', ')}`);
+  console.log(`심볼: ${symbolPreview}${symbols.length > 15 ? ' ...' : ''}`);
+  console.log(`심볼 개수: ${symbols.length}개 (요청 ${requestedSymbols.length} + 보유 추가 ${addedByPositions.length})`);
   console.log(`기준일: ${today}`);
   console.log(`로드 기간: 최근 ${options.lookbackDays}일`);
   console.log(`SPY 레짐 필터: ${options.useSPYFilter ? 'ON' : 'OFF'}`);
@@ -103,7 +148,7 @@ export async function runPortfolioSignal(options: PortfolioSignalOptions): Promi
   // ── 2. 심볼별 신호 생성 ────────────────────────────────────────
   const results: SymbolSignalResult[] = [];
 
-  for (const raw of options.symbols) {
+  for (const raw of symbols) {
     const { symbol, source } = resolveSymbol(raw);
     const market = sourceToMarket(source);
     const broker = sourceToBroker(source);

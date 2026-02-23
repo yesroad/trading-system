@@ -1,6 +1,6 @@
 /**
  * yfinance(=Yahoo Chart API) 배치 수집 워커
- * - 기본: 15분 주기
+ * - 기본: 5분 주기 (환경변수로 조정 가능)
  * - 실패 시: 지수 백오프(최대 15분)
  * - 실행 조건(옵션):
  *   - MARKET: 미국 정규장(09:30~16:00 ET) + 휴일/주말 스킵
@@ -38,8 +38,9 @@ import { createGlobalThrottle } from './utils/throttle.js';
 
 const TIMEFRAME = '15m';
 
-// 정상 주기(성공 시)
-const BASE_LOOP_MS = 15 * 60 * 1000;
+// 정상 주기(성공 시, 최소 1분)
+const configuredLoopMs = envNumber('YF_LOOP_INTERVAL_MS', 5 * 60 * 1000) ?? 5 * 60 * 1000;
+const BASE_LOOP_MS = Math.max(60_000, Math.floor(configuredLoopMs));
 
 // 실패 백오프(최소 30초 ~ 최대 BASE_LOOP_MS)
 const BACKOFF_MIN_MS = 30_000;
