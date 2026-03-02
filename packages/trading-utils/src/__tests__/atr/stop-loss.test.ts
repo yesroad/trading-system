@@ -90,11 +90,7 @@ describe('calculateATRStopLoss (롱 포지션)', () => {
 
 describe('calculateMultipleATRStopLoss', () => {
   it('여러 배수로 손절가를 계산해야 함', () => {
-    const results = calculateMultipleATRStopLoss(
-      new Big(100000),
-      new Big(1000),
-      [1.5, 2.0, 2.5]
-    );
+    const results = calculateMultipleATRStopLoss(new Big(100000), new Big(1000), [1.5, 2.0, 2.5]);
 
     expect(results).toHaveLength(3);
 
@@ -112,10 +108,7 @@ describe('calculateMultipleATRStopLoss', () => {
   });
 
   it('기본 배수 [1.5, 2.0, 2.5, 3.0]을 사용해야 함', () => {
-    const results = calculateMultipleATRStopLoss(
-      new Big(100000),
-      new Big(1000)
-    );
+    const results = calculateMultipleATRStopLoss(new Big(100000), new Big(1000));
 
     expect(results).toHaveLength(4);
     expect(results[0].atrMultiplier).toBe(1.5);
@@ -128,7 +121,7 @@ describe('calculateMultipleATRStopLoss', () => {
     const results = calculateMultipleATRStopLoss(
       new Big(100000),
       new Big(5000), // 높은 ATR
-      [1.0, 2.0]
+      [1.0, 2.0],
     );
 
     // 1.0x: 5% (제한 없음)
@@ -205,5 +198,57 @@ describe('calculateATRStopLossShort (숏 포지션)', () => {
 
     // 거리는 동일
     expect(longResult.stopLossDistance.toNumber()).toBe(shortResult.stopLossDistance.toNumber());
+  });
+});
+
+describe('정책 보호 (회귀 방지)', () => {
+  it('롱 포지션에서 손절 퍼센트가 minPct와 같으면 최소 clamp가 발생하지 않아야 함', () => {
+    const result = calculateATRStopLoss({
+      entry: new Big(100000),
+      atr: new Big(250),
+      multiplier: 2.0,
+      minPct: 0.005,
+    });
+
+    expect(result.stopLossPct.toNumber()).toBe(0.005);
+    expect(result.stopLoss.toNumber()).toBe(99500);
+    expect(result.clampedByMin).toBe(false);
+  });
+
+  it('숏 포지션에서 손절 퍼센트가 maxPct와 같으면 최대 clamp가 발생하지 않아야 함', () => {
+    const result = calculateATRStopLossShort({
+      entry: new Big(100000),
+      atr: new Big(2500),
+      multiplier: 2.0,
+      maxPct: 0.05,
+    });
+
+    expect(result.stopLossPct.toNumber()).toBe(0.05);
+    expect(result.stopLoss.toNumber()).toBe(105000);
+    expect(result.clampedByMax).toBe(false);
+  });
+
+  it('clamp 적용 후에도 stopLossDistance는 entry * stopLossPct와 일치해야 함', () => {
+    const longResult = calculateATRStopLoss({
+      entry: new Big(100000),
+      atr: new Big(100),
+      multiplier: 2.0,
+      minPct: 0.005,
+    });
+    const shortResult = calculateATRStopLossShort({
+      entry: new Big(100000),
+      atr: new Big(4000),
+      multiplier: 2.0,
+      maxPct: 0.05,
+    });
+
+    expect(longResult.clampedByMin).toBe(true);
+    expect(shortResult.clampedByMax).toBe(true);
+    expect(longResult.stopLossDistance.eq(new Big(100000).times(longResult.stopLossPct))).toBe(
+      true,
+    );
+    expect(shortResult.stopLossDistance.eq(new Big(100000).times(shortResult.stopLossPct))).toBe(
+      true,
+    );
   });
 });
