@@ -316,19 +316,16 @@ TELEGRAM_BOT_TOKEN=your-telegram-token
 TELEGRAM_CHAT_ID=your-chat-id
 AI_MONTHLY_BUDGET_USD=15
 AI_ESTIMATED_COST_PER_CALL_USD=0.0075
-AI_DAILY_LIMIT=50              # 글로벌 일 상한(오토스케일 cap 상한)
-AI_DAILY_LIMIT_CRYPTO=20       # 기본 시장별 배분
+AI_DAILY_LIMIT=50
+AI_DAILY_LIMIT_CRYPTO=20
 AI_DAILY_LIMIT_KRX=10
 AI_DAILY_LIMIT_US=0
 AI_HOURLY_LIMIT=120
-AI_TECHNICAL_ENRICH_LIMIT=12   # LLM 호출 시 기술지표 보강 최대 종목 수
+AI_TECHNICAL_ENRICH_LIMIT=12
 
 # Trade Executor / Monitoring Bot 공통
 LOOP_MODE=true
 EXECUTE_MARKETS=CRYPTO,KRX
-
-# 서비스 override 예시 (services/upbit-collector/.env)
-LOOP_INTERVAL_MS=10000
 ```
 
 ### 설치 및 실행
@@ -461,23 +458,11 @@ trading-system/
 - `compliance-logging` - ACE 프레임워크
 - 기타 14개 스킬
 
-**사용 예:**
-
-```
-"BTC 차트를 technical-analyst로 분석하고
- risk-management로 검증한 뒤
- coding-standards 지켜서 구현해줘"
-```
-
 ---
 
 ## 🧪 테스트
 
-- 이 모노레포는 워크스페이스별 테스트 스크립트를 사용합니다.
-- 루트 `package.json`에는 `test` 스크립트가 없으므로 서비스/패키지 단위로 실행합니다.
-
 ```bash
-# 예시
 yarn workspace @workspace/trading-utils test
 yarn workspace trade-executor test
 yarn workspace backtest-engine test
@@ -506,10 +491,7 @@ module.exports = {
 ```
 
 ```bash
-# PM2로 시작
 pm2 start ecosystem.config.js
-
-# 저장 및 자동 시작 설정
 pm2 save
 pm2 startup
 ```
@@ -517,12 +499,21 @@ pm2 startup
 ### Docker (선택)
 
 ```bash
-# 전체 빌드
 docker-compose build
-
-# 실행
 docker-compose up -d
 ```
+
+---
+
+## 🤔 What I'd Do Differently
+
+1. **대시보드를 더 일찍 만들 것** — DB 중심 아키텍처를 먼저 설계했는데, 웹 대시보드를 초기부터 만들었다면 디버깅과 모니터링이 훨씬 편했을 것. 로그만으로는 시장 상황과 AI 판단을 시각적으로 연결하기 어려웠음
+
+2. **AI 예산 관리를 처음부터 설계할 것** — 개발 초기엔 AI 호출 제한 없이 시작했다가 비용이 생각보다 빠르게 늘어 나중에 budget/cooldown 로직을 추가. 처음부터 `AI_DAILY_LIMIT`, `cooldown` 등을 설계에 포함했다면 코드가 더 깔끔했을 것
+
+3. **백테스팅을 개발 초기부터 활용할 것** — 전략 변경마다 실제 시장에서 검증하는 방식으로 시작했는데, 백테스팅 엔진을 먼저 갖추고 전략을 검증했다면 시행착오를 줄일 수 있었을 것
+
+4. **서비스 격리 원칙을 처음부터 엄격하게** — 초기에 일부 서비스 간 직접 import가 섞였고, 이를 DB 경유 방식으로 리팩토링하는 데 추가 공수가 들었음. immutable-rules를 처음부터 적용했다면 더 좋았을 것
 
 ---
 
