@@ -1,6 +1,51 @@
 import Big from 'big.js';
 import type { ATRStopLossParams, ATRStopLossResult } from '../types.js';
 
+type PositionSide = 'LONG' | 'SHORT';
+
+type ClampStopLossResult = {
+  stopLoss: Big;
+  stopLossPct: Big;
+  clampedByMin: boolean;
+  clampedByMax: boolean;
+};
+
+function applyStopLossPctClamp(params: {
+  entry: Big;
+  stopLoss: Big;
+  stopLossPct: Big;
+  minPct: number;
+  maxPct: number;
+  side: PositionSide;
+}): ClampStopLossResult {
+  const { entry, minPct, maxPct, side } = params;
+  let { stopLoss, stopLossPct } = params;
+
+  let clampedByMin = false;
+  let clampedByMax = false;
+
+  if (stopLossPct.lt(minPct)) {
+    stopLossPct = new Big(minPct);
+    const distance = entry.times(minPct);
+    stopLoss = side === 'LONG' ? entry.minus(distance) : entry.plus(distance);
+    clampedByMin = true;
+  }
+
+  if (stopLossPct.gt(maxPct)) {
+    stopLossPct = new Big(maxPct);
+    const distance = entry.times(maxPct);
+    stopLoss = side === 'LONG' ? entry.minus(distance) : entry.plus(distance);
+    clampedByMax = true;
+  }
+
+  return {
+    stopLoss,
+    stopLossPct,
+    clampedByMin,
+    clampedByMax,
+  };
+}
+
 /**
  * ATR 기반 동적 손절매 계산
  *
@@ -30,8 +75,8 @@ export function calculateATRStopLoss(params: ATRStopLossParams): ATRStopLossResu
     entry,
     atr,
     multiplier = 2.0,
-    minPct = 0.005,  // 0.5%
-    maxPct = 0.05,   // 5.0%
+    minPct = 0.005, // 0.5%
+    maxPct = 0.05, // 5.0%
   } = params;
 
   // ATR * 배수로 손절 거리 계산
@@ -41,33 +86,24 @@ export function calculateATRStopLoss(params: ATRStopLossParams): ATRStopLossResu
   let stopLoss = entry.minus(atrDistance);
 
   // 퍼센트 거리 계산
-  let stopLossPct = atrDistance.div(entry);
-
-  // 제한 플래그
-  let clampedByMin = false;
-  let clampedByMax = false;
-
-  // 최소 퍼센트 제한 (손절이 너무 좁으면)
-  if (stopLossPct.lt(minPct)) {
-    stopLossPct = new Big(minPct);
-    stopLoss = entry.minus(entry.times(minPct));
-    clampedByMin = true;
-  }
-
-  // 최대 퍼센트 제한 (손절이 너무 넓으면)
-  if (stopLossPct.gt(maxPct)) {
-    stopLossPct = new Big(maxPct);
-    stopLoss = entry.minus(entry.times(maxPct));
-    clampedByMax = true;
-  }
+  const stopLossPct = atrDistance.div(entry);
+  const clamped = applyStopLossPctClamp({
+    entry,
+    stopLoss,
+    stopLossPct,
+    minPct,
+    maxPct,
+    side: 'LONG',
+  });
+  stopLoss = clamped.stopLoss;
 
   return {
     stopLoss,
     stopLossDistance: entry.minus(stopLoss),
-    stopLossPct,
+    stopLossPct: clamped.stopLossPct,
     atrMultiplier: multiplier,
-    clampedByMin,
-    clampedByMax,
+    clampedByMin: clamped.clampedByMin,
+    clampedByMax: clamped.clampedByMax,
   };
 }
 
@@ -95,14 +131,14 @@ export function calculateATRStopLoss(params: ATRStopLossParams): ATRStopLossResu
 export function calculateMultipleATRStopLoss(
   entry: Big,
   atr: Big,
-  multipliers = [1.5, 2.0, 2.5, 3.0]
+  multipliers = [1.5, 2.0, 2.5, 3.0],
 ): ATRStopLossResult[] {
   return multipliers.map((mult) =>
     calculateATRStopLoss({
       entry,
       atr,
       multiplier: mult,
-    })
+    }),
   );
 }
 
@@ -122,13 +158,7 @@ export function calculateMultipleATRStopLoss(
  * ```
  */
 export function calculateATRStopLossShort(params: ATRStopLossParams): ATRStopLossResult {
-  const {
-    entry,
-    atr,
-    multiplier = 2.0,
-    minPct = 0.005,
-    maxPct = 0.05,
-  } = params;
+  const { entry, atr, multiplier = 2.0, minPct = 0.005, maxPct = 0.05 } = params;
 
   // ATR * 배수로 손절 거리 계산
   const atrDistance = atr.times(multiplier);
@@ -137,32 +167,23 @@ export function calculateATRStopLossShort(params: ATRStopLossParams): ATRStopLos
   let stopLoss = entry.plus(atrDistance);
 
   // 퍼센트 거리 계산
-  let stopLossPct = atrDistance.div(entry);
-
-  // 제한 플래그
-  let clampedByMin = false;
-  let clampedByMax = false;
-
-  // 최소 퍼센트 제한
-  if (stopLossPct.lt(minPct)) {
-    stopLossPct = new Big(minPct);
-    stopLoss = entry.plus(entry.times(minPct));
-    clampedByMin = true;
-  }
-
-  // 최대 퍼센트 제한
-  if (stopLossPct.gt(maxPct)) {
-    stopLossPct = new Big(maxPct);
-    stopLoss = entry.plus(entry.times(maxPct));
-    clampedByMax = true;
-  }
+  const stopLossPct = atrDistance.div(entry);
+  const clamped = applyStopLossPctClamp({
+    entry,
+    stopLoss,
+    stopLossPct,
+    minPct,
+    maxPct,
+    side: 'SHORT',
+  });
+  stopLoss = clamped.stopLoss;
 
   return {
     stopLoss,
     stopLossDistance: stopLoss.minus(entry),
-    stopLossPct,
+    stopLossPct: clamped.stopLossPct,
     atrMultiplier: multiplier,
-    clampedByMin,
-    clampedByMax,
+    clampedByMin: clamped.clampedByMin,
+    clampedByMax: clamped.clampedByMax,
   };
 }

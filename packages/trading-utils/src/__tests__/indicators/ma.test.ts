@@ -6,7 +6,7 @@ import {
   isPriceAboveMA,
   checkMACrossover,
 } from '../../indicators/ma.js';
-import type { Candle } from '../../types.js';
+import type { Candle, MAType } from '../../types.js';
 
 function createCandle(close: number): Candle {
   return {
@@ -80,7 +80,9 @@ describe('calculateMA', () => {
       candles.push(createCandle(100 + i));
     }
 
-    expect(() => calculateMA(candles, 5, 'INVALID' as any)).toThrow('지원하지 않는 이동평균 타입');
+    expect(() => calculateMA(candles, 5, 'INVALID' as unknown as MAType)).toThrow(
+      '지원하지 않는 이동평균 타입',
+    );
   });
 });
 
